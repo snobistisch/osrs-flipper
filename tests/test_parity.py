@@ -722,6 +722,18 @@ class ParityTests(unittest.TestCase):
                        json.dumps(self.recent(3, 40))))
         self.assertEqual(short, [None])
 
+    def test_plain_sum_adds_left_to_right(self):
+        # Python 3.12 and later compensate the built-in sum(); the browser
+        # does not. These values tell the two apart.
+        values = [1e16, 1.0, 1.0, -1e16, 0.1, 0.2, 0.3]
+        expected = 0.0
+        for value in values:
+            expected += value
+        self.assertEqual(engine.plain_sum(values), expected)
+        self.assertEqual(engine.plain_sum(values), js(
+            "{}.reduce((a, b) => a + b, 0)".format(json.dumps(values)))[0])
+        self.assertEqual(engine.plain_sum([]), 0.0)
+
     def test_regular_series_matches_exactly(self):
         # The live shape: only traded buckets, some outside the window, one
         # still open, a few malformed.

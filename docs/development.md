@@ -64,7 +64,9 @@ shared formula changes. Plan selection is shared too:
 page's own code under Node). Two details bite when porting: Python's
 `round()` rounds halves to even where `Math.round` rounds them up, so use
 `engine.round_half_up`; and a float product such as `45 * (1 - 1/3)` is not
-30. Saved reservations and the bank-risk slider exist only in the browser;
+30. A third: from Python 3.12 the built-in `sum()` compensates the rounding
+of floats where `reduce` in the browser does not, so a float total that both
+sides must agree on goes through `engine.plain_sum`. Saved reservations and the bank-risk slider exist only in the browser;
 the CLI has `--bank-risk`.
 
 `backtest/` may import numpy; `engine.py`, `stats.py`, `filters.py`, the CLI

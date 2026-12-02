@@ -519,6 +519,20 @@ def round_half_up(value: float) -> int:
     return int(math.floor(value + 0.5))
 
 
+def plain_sum(values) -> float:
+    """Add left to right, one rounding per step: JavaScript's reduce.
+
+    From Python 3.12 the built-in sum() compensates the rounding error of
+    floats, so the same list gives a total that differs in the last bit from
+    the one the browser and Python 3.9 compute. Where a float total has to be
+    equal in both implementations it goes through this.
+    """
+    total = 0.0
+    for value in values:
+        total += value
+    return total
+
+
 def parse_gp(text: str) -> int:
     """Parse a gp amount the way players write it: '250k', '1.5m', '2b',
     '1,000,000', '500k gp'. Raises ValueError for anything else."""
@@ -2585,12 +2599,12 @@ def replay_offer(points: List[dict], *, buy: int, sell: int, qty: int,
         return None
     half = count // 2
     return ReplayView(
-        placements=count, mean_profit=sum(profits) / count,
+        placements=count, mean_profit=plain_sum(profits) / count,
         completion_rate=completions / count,
         bought_share=bought_total / count, sold_share=sold_total / count,
         loss_rate=losses / count, mean_slot_hours=slot_hours / count,
-        older_profit=sum(profits[:half]) / half,
-        newer_profit=sum(profits[half:]) / (count - half))
+        older_profit=plain_sum(profits[:half]) / half,
+        newer_profit=plain_sum(profits[half:]) / (count - half))
 
 
 def gp_per_slot_hour(expected_gp: float, total_seconds: float) -> float:
