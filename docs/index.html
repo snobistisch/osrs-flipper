@@ -971,7 +971,7 @@ footer { margin-top: 1.6rem; color: var(--text-dim); font-size: 0.8rem; }
         <option value="balanced">Balanced</option>
         <option value="large" selected>Large</option>
       </select>
-      <div class="small dim">Larger orders earn more if your offers fill quickly and lose more if they do not. Real offers filled at about the 'large' rate; only 'careful' has been tested on held-out data.</div>
+      <div class="small dim">Larger orders earn more if your offers fill quickly and lose more if they do not. Real offers filled at about the 'large' rate, and on the held-out fortnight of December 2026 the larger sizes earned more in every strategy.</div>
     </div>
     <div class="field hidden" id="overnight-field">
       <label for="f-horizon">Next check in</label>
@@ -1212,8 +1212,9 @@ const DEFAULT_ACCOUNT = "members";
 const DEFAULT_STRATEGY = "active";
 /* Order size, in every strategy: the share of crossing volume an offer is
    sized on. Large is the default because real offers filled at about that
-   rate (docs/model.md, "Live fills"); only "careful" has been tested on
-   held-out data. Same as engine.ORDER_SIZES and engine.DEFAULT_ORDER_SIZE. */
+   rate (docs/model.md, "Live fills"), and on the held-out fortnight of
+   December 2026 the larger sizes earned more in every strategy. Same as
+   engine.ORDER_SIZES and engine.DEFAULT_ORDER_SIZE. */
 const ORDER_SIZES = { careful: 0.0, balanced: 0.15, large: 0.30 };
 const DEFAULT_ORDER_SIZE = "large";
 const DEFAULT_OVERNIGHT_HOURS = 8;
@@ -1301,13 +1302,13 @@ const CAL = {
   touch_fill_weight: 0.0,
   // Share of the volume that traded strictly THROUGH an Active offer's price
   // that reaches the offer (ORDER_SIZES sets it per plan). 0 means the queue
-  // share, and 0 is the only value evaluated on held-out data.
-  // CALIBRATE from journal fills.
+  // share. CALIBRATE from journal fills.
   crossing_capture_share: 0.0,
   // The same share for an offer that rests unwatched (Away, Max profit).
   // Nobody reprices it when it is outbid; every larger value earned less on
-  // average in the backtest. 0 is the queue share; plans set both shares
-  // from the order size.
+  // average in the November 2026 backtest, and more with the December 2026
+  // rules (week of evidence, longer listing). 0 is the queue share; plans
+  // set both shares from the order size.
   resting_capture_share: 0.0,
   min_leg_seconds: 60,             // DERIVED: human time per leg
   adverse_selection_gamma: 0.5,    // CALIBRATE
@@ -1361,6 +1362,20 @@ const CAL = {
   raid_catch_up_gp: 10000000,
 
   horizon_hours: WINDOW_HOURS,
+  // Hours of 1-hour buckets a Max profit or Away offer is replayed on as
+  // well as on its 5-minute series: thirty hours of 5-minute buckets hold a
+  // 24-hour offer once, a week of hourly ones holds it on every weekday.
+  // On the tuning period it took Max profit from 10.0k to 17.0k bank gp/h
+  // and Away from 2.4k to 4.7k (mean of six fill assumptions); on the
+  // held-out fortnight the gain was smaller and not significant. 0 = off.
+  // Not for Active (longReplayWindow). Same as engine.Calibration.
+  long_replay_hours: 168.0,
+  // How long bought stock may stay listed before what is unsold is sold at
+  // the going price: hours after an Active offer was placed, hours after
+  // the return from an Away absence. The plan is still chosen on the strict
+  // deadlines; these say what to do with stock that missed them.
+  active_exit_hours: 12.0,
+  away_exit_hours: 16.0,
 };
 
 /* ---- tax ---- */
@@ -2305,6 +2320,36 @@ const REACH_TIMESTEP = "5m";
 const REACH_WINDOW_HOURS = 24;         // one full daily cycle
 const REACH_BUCKET_HOURS = 5 / 60;
 const REACH_MIN_BUCKETS = 12;          // traded buckets per side, or no verdict
+const RECENT_SERIES_BUCKETS = 365;     // what /timeseries returns per request
+const RECENT_SERIES_SECONDS = 300;     // one 5-minute bucket
+
+/* The last `buckets` closed buckets before `now`, one point each.
+   /timeseries leaves out every bucket in which the item did not trade: 365
+   five-minute points of a thin item cover two days, not thirty hours. The
+   replay counts points as time, so on such a series a 24-hour deadline was
+   really a much longer one, and the thinner the item the more it was
+   flattered. Here every bucket of the window gets a point, an empty one
+   where nothing traded, and points outside the window are dropped. Mirrors
+   engine.regular_series. */
+function regularSeries(rawPoints, bucketSeconds, buckets, now) {
+  const step = Math.trunc(bucketSeconds);
+  const last = Math.floor(Math.trunc(now) / step) * step - step;
+  const first = last - (Math.trunc(buckets) - 1) * step;
+  const byStart = new Map();
+  for (const p of rawPoints || []) {
+    if (!p || typeof p !== "object" || !Number.isFinite(p.timestamp)) continue;
+    const start = Math.floor(Math.trunc(p.timestamp) / step) * step;
+    if (first <= start && start <= last) byStart.set(start, p);
+  }
+  const series = [];
+  for (let start = first; start <= last; start += step) {
+    series.push(byStart.get(start) || { timestamp: start, avgHighPrice: null,
+      highPriceVolume: 0, avgLowPrice: null, lowPriceVolume: 0 });
+  }
+  return series;
+}
+const recentSeries = (points, now) =>
+  regularSeries(points, RECENT_SERIES_SECONDS, RECENT_SERIES_BUCKETS, now);
 
 function reachView(rawPoints, windowHours = REACH_WINDOW_HOURS,
                    bucketHours = REACH_BUCKET_HOURS) {
@@ -2365,6 +2410,8 @@ function replayOffer(rawPoints, o) {
   } else {
     buyUntil = Math.max(1, Math.floor(horizon / 2)); sellFrom = 0; total = horizon;
   }
+  // Buckets between two placements.
+  const stride = Math.max(1, Math.trunc(o.stride ?? REPLAY_STRIDE_BUCKETS));
   if (!(o.qty > 0) || !(o.buyShare > 0) || !(o.sellShare > 0) ||
       buckets.length < total) return null;
 
@@ -2382,7 +2429,7 @@ function replayOffer(rawPoints, o) {
   const unitNet = netRevenue(o.sell, o.exempt, o.bond);
   const profits = [];
   let completions = 0, boughtTotal = 0, soldTotal = 0, losses = 0, slotHours = 0;
-  for (let start = 0; start <= buckets.length - total; start += REPLAY_STRIDE_BUCKETS) {
+  for (let start = 0; start <= buckets.length - total; start += stride) {
     let bought = 0, sold = 0, exitPrice = 0, occupied = total;
     for (let step = 0; step < total; step++) {
       const index = start + step;
@@ -2418,10 +2465,25 @@ function replayOffer(rawPoints, o) {
     boughtShare: boughtTotal / count, soldShare: soldTotal / count,
     lossRate: losses / count, meanSlotHours: slotHours / count,
     olderProfit, newerProfit,
+    // The same cautious figure on days of 1-hour buckets (withLongReplay);
+    // null = not replayed there.
+    longProfit: null,
     // An edge that is real shows in both halves of the window.
     stableProfit: Math.min(olderProfit, newerProfit),
   };
 }
+
+/* The second replay, on days of 1-hour buckets (CAL.long_replay_hours).
+   Same as engine.LONG_REPLAY_*. */
+const LONG_REPLAY_TIMESTEP = "1h";
+const LONG_REPLAY_BUCKET_SECONDS = 3600;
+const LONG_REPLAY_STRIDE_BUCKETS = 2;  // a new placement every 2 hours
+
+/* Hours of 1-hour buckets an offer of this strategy is replayed on as well;
+   0 for Active, whose 4-hour offers an hourly bucket is too coarse to judge.
+   Mirrors engine.long_replay_window. */
+const longReplayWindow = (strategy) => strategy === "active"
+  ? 0 : Math.max(0, Math.trunc(CAL.long_replay_hours));
 
 /* ---- portfolio selection: slots AND bank ----
    Ranking each item on its own and funding from the top is right only when
@@ -2579,9 +2641,17 @@ const etaBand = (r) =>
   `TYPICAL ${formatDuration(r.roundTripP50Seconds ?? r.totalSeconds)} · ` +
   `80% BY ${formatDuration(r.roundTripP80Seconds ?? r.totalSeconds)} · ` +
   `90% BY ${formatDuration(r.roundTripP90Seconds ?? r.totalSeconds)}`;
-const repriceText = (r) =>
-  `NOTHING BOUGHT AFTER ${formatDuration(r.repriceCheckSeconds || CAL.reprice_check_max_minutes * 60)}? RE-CHECK MARGIN &amp; REPRICE · ` +
-  `NOT SOLD BY ${formatDuration(r.cancelBySeconds || (r.horizonHours || WINDOW_HOURS) * SECONDS_PER_HOUR)}? CANCEL THE REST`;
+/* What to do with an offer that runs late. Max profit: cancel what is left
+   at its deadline. Active: cancel the unfilled part of the BUY, and leave
+   what was bought listed until CAL.active_exit_hours after placing — selling
+   it off at once was the largest single loss in the backtest. */
+const repriceText = (r) => {
+  const check = `NOTHING BOUGHT AFTER ${formatDuration(r.repriceCheckSeconds || CAL.reprice_check_max_minutes * 60)}? RE-CHECK MARGIN &amp; REPRICE · `;
+  const cancelBy = formatDuration(r.cancelBySeconds || (r.horizonHours || WINDOW_HOURS) * SECONDS_PER_HOUR);
+  return r.mode === "profit"
+    ? `${check}NOT SOLD BY ${cancelBy}? CANCEL THE REST`
+    : `${check}BUY NOT FILLED BY ${cancelBy}? CANCEL ITS REST · KEEP THE SELL LISTED UP TO ${CAL.active_exit_hours}H AFTER PLACING`;
+};
 
 const pctOf = (x) => `${Math.round(Math.abs(x) * 100)}%`;
 
@@ -4156,8 +4226,30 @@ function withReplay(row, points, config) {
   row.replaySizes = sizes;
 }
 
-/* The replayed profit the policy counts: the smaller of the older and the
-   newer half of the window. */
+/* Replay the row's offer on `hours` of 1-hour buckets as well, at each size
+   the 5-minute replay measured. Thirty hours of 5-minute buckets hold a
+   24-hour offer once: its thirteen placements start within six hours of
+   each other, so "both halves" of that window are the same day. A week of
+   hourly buckets holds it on every weekday. Each size keeps its 5-minute
+   result and gains the weaker half of the hourly one; the plan counts the
+   weakest of them. No series, or too short a one, is no evidence: 0.
+   Mirrors filters._with_long_replay. */
+function withLongReplay(row, points, config, now, hours) {
+  const series = regularSeries(points || [], LONG_REPLAY_BUCKET_SECONDS, hours, now);
+  for (const [qty, view] of row.replaySizes) {
+    const longView = replayOffer(series, { buy: row.buy, sell: row.sell, qty,
+      buyShare: row.buyShare, sellShare: row.sellShare, mode: config.strategy,
+      horizonHours: config.horizonHours, exempt: row.exempt, bond: row.bond,
+      bucketHours: LONG_REPLAY_BUCKET_SECONDS / SECONDS_PER_HOUR,
+      stride: LONG_REPLAY_STRIDE_BUCKETS });
+    view.longProfit = longView ? longView.stableProfit : 0;
+    view.stableProfit = Math.min(view.olderProfit, view.newerProfit, view.longProfit);
+  }
+}
+
+/* The replayed profit the policy counts: the weakest of the older and the
+   newer half of the 5-minute window and, for Max profit and Away, of the
+   week of 1-hour buckets. */
 const replayProfit = (view) => view.stableProfit;
 
 /* Replayed profit in the strategy's own unit: per slot-hour for Active, per
@@ -4370,8 +4462,10 @@ async function refineTopRows(rows, config, now) {
       // reached, and what this concrete offer would have done on them.
       let recentPoints = null;
       if (view != null) {
-        try { recentPoints = await fetchTimeseries(row.id, REACH_TIMESTEP); }
-        catch { /* no recent series: the row stays unmeasured and unfunded */ }
+        try {
+          recentPoints = recentSeries(
+            await fetchTimeseries(row.id, REACH_TIMESTEP), now);
+        } catch { /* no recent series: the row stays unmeasured and unfunded */ }
       }
       const reach = recentPoints ? reachView(recentPoints) : null;
       if (view == null) {
@@ -4454,6 +4548,16 @@ async function refineTopRows(rows, config, now) {
         ? choice.sellVolume1h / reach.highVolumePerHour : null;
       row.replay = null; row.replaySizes = [];
       if (row.buyReach != null) withReplay(row, recentPoints, config);
+      // Max profit and Away: the offer also has to hold up on a week of
+      // 1-hour buckets. Asked only for rows the 5-minute replay let through;
+      // a failed request leaves such a row without that evidence, unfunded.
+      const longHours = longReplayWindow(config.strategy);
+      if (longHours > 0 && row.replaySizes.some(([, v]) => replayProfit(v) > 0)) {
+        let longPoints = null;
+        try { longPoints = await fetchTimeseries(row.id, LONG_REPLAY_TIMESTEP); }
+        catch { /* no hourly series: no evidence over days */ }
+        withLongReplay(row, longPoints, config, now, longHours);
+      }
       row.competitors = crowd; row.sigmaDaily = view.ou ? view.ou.sigma : null;
       row.ou = view.ou;
       row.fillShare = view.fillShare;
@@ -4465,7 +4569,8 @@ async function refineTopRows(rows, config, now) {
       row.meanReverting = Boolean(view.ou && view.ou.meanReverting);
       row.halfLifeHours = view.ou && view.ou.halfLifeDays != null
         ? view.ou.halfLifeDays * HOURS_PER_DAY : null;
-      row.ouLevel = view.ou ? Math.round(view.ou.levelGp) : null;
+      row.ouLevel = view.ou && Number.isFinite(view.ou.levelGp)
+        ? Math.round(view.ou.levelGp) : null;
       row.regimeScore = view.regimeScore;
       row.longExecution = executionEvidenceView(historyPoints, row.exempt,
         row.margin, HISTORY_BUCKET_HOURS,
@@ -4501,7 +4606,8 @@ async function refineTopRows(rows, config, now) {
     while (recentCursor < recentTargets.length) {
       const row = recentTargets[recentCursor++];
       try {
-        const points = await fetchTimeseries(row.id, RECENT_EXECUTION_TIMESTEP);
+        const points = recentSeries(
+          await fetchTimeseries(row.id, RECENT_EXECUTION_TIMESTEP), now);
         row.recentExecution = executionEvidenceView(points, row.exempt,
           row.margin, 5 / 60, RECENT_EXECUTION_HOURS, row.bond);
       } catch { /* 14-day execution evidence remains available */ }
@@ -4957,7 +5063,18 @@ function executionTimingNote(x, nowMs) {
     : CAL.reprice_check_max_minutes * 60;
   const cancelBy = Number(x.cancelBySeconds) > 0 ? Number(x.cancelBySeconds) : null;
   if (cancelBy != null && elapsed >= cancelBy && Number(x.sold || 0) < Number(x.qty)) {
-    return `Past the 90% round-trip time (${formatDuration(cancelBy)}): cancel what is left, re-check the live margin and re-plan.`;
+    if (x.mode === "profit") {
+      return `Past the 90% round-trip time (${formatDuration(cancelBy)}): cancel what is left, re-check the live margin and re-plan.`;
+    }
+    // Active: the buy is done for, the stock is not. Bought units stay
+    // listed until CAL.active_exit_hours after the offer was placed.
+    const exit = CAL.active_exit_hours * SECONDS_PER_HOUR;
+    if (elapsed >= exit) {
+      return `Listed for ${formatDuration(exit)}: sell what is still unsold at the going price and re-plan.`;
+    }
+    return Number(x.bought || 0) > 0
+      ? `Past the 90% round-trip time (${formatDuration(cancelBy)}): cancel what is left of the buy, and leave what you bought listed at your sell price until ${formatDuration(exit)} after you placed the offer. Sell what is still unsold then at the going price.`
+      : `Past the 90% round-trip time (${formatDuration(cancelBy)}) with nothing bought: cancel the buy, re-check the live margin and re-plan.`;
   }
   if (elapsed >= check && Number(x.bought || 0) <= 0) {
     return `Saved ${formatDuration(elapsed)} ago. If not one unit has bought yet (check at ${formatDuration(check)}), the forecast has failed — re-check the live margin, then reprice or cancel. Use Edit to record units bought.`;
@@ -5277,7 +5394,7 @@ function show(allRows, config, statusText) {
   $("#ranking-heading").textContent = overnight ? "Horizon EV" : profit ? "Profit/flip" : "EV/slot/h";
   $("#time-heading").textContent = overnight ? "Return + sell" : "Round trip";
   if (state.tab === "flip") $("#tab-blurb").textContent = overnight
-    ? `Buy offers rest for ${config.horizonHours}h — some below today's price, to catch a dip on items that measurably bounce back. You sell on return, with a ${CAL.overnight_liquidation_hours}h sell window. Before you go: leave listed sell offers in place, and cancel Active buys that have not filled — they were priced for someone watching.`
+    ? `Buy offers rest for ${config.horizonHours}h — some below today's price, to catch a dip on items that measurably bounce back. You list the sells on return and leave what has not sold in place, for up to ${CAL.away_exit_hours}h. Before you go: leave listed sell offers in place, and cancel Active buys that have not filled — they were priced for someone watching.`
     : profit ? PROFIT_BLURB(config.horizonHours) : TAB_BLURB.flip;
   savePreferences();
   $("#plan").classList.toggle("hidden", state.tab !== "flip" ||
@@ -5388,7 +5505,7 @@ function renderTerminalStats(config) {
 
 /* When a careful plan leaves most of the bank idle, name the setting that
    decides how much it commits. */
-const ORDER_SIZE_HINT = "Order size is set to careful. Balanced or large commit more of the bank; neither has been tested on held-out data.";
+const ORDER_SIZE_HINT = "Order size is set to careful. Balanced or large commit more of the bank, and earned more on the held-out fortnight of December 2026.";
 function orderSizeHint(config, committed) {
   return normalizeOrderSize(config.orderSize) === "careful"
     && committed < 0.25 * config.capital ? ORDER_SIZE_HINT : "";
@@ -5513,14 +5630,16 @@ function renderPlan(config) {
     const reason = planReason(state.planSelection, config.strategy);
     parts.push(reason.charAt(0).toUpperCase() + reason.slice(1) + ".");
   }
-  const evidence = `A flip is funded only if its exact offer, replayed on the item's own last day of 5-minute trading, made money in both halves of that window: a buy fills only where sellers traded below your price, a sell only where buyers traded above it, and stock still unsold at the deadline is sold at the going instant-sell price. EXPECTED is that replayed result, not the quoted margin times quantity. It is measured on public trades, not on your fills — how much of the passing volume reaches your offer is an assumption until you log real offers${config.crossingCaptureShare > 0 ? `: offers are sized on ${Math.round(config.crossingCaptureShare * 100)}% of the volume that trades through their price, so an offer that fills slower than its time band was sized too large` : ""}.`;
+  const week = longReplayWindow(config.strategy) > 0
+    ? `, and again on its last ${Math.round(longReplayWindow(config.strategy) / 24)} days of 1-hour trading` : "";
+  const evidence = `A flip is funded only if its exact offer, replayed on the item's own last day of 5-minute trading, made money in both halves of that window${week}: a buy fills only where sellers traded below your price, a sell only where buyers traded above it, and stock still unsold at the deadline is sold at the going instant-sell price. EXPECTED is that replayed result (the weakest of what was measured), not the quoted margin times quantity. It is measured on public trades, not on your fills — how much of the passing volume reaches your offer is an assumption until you log real offers${config.crossingCaptureShare > 0 ? `: offers are sized on ${Math.round(config.crossingCaptureShare * 100)}% of the volume that trades through their price, so an offer that fills slower than its time band was sized too large` : ""}.`;
   const cap = `At most ${config.bankRiskPercent}% of your bank (${formatGp(config.maxPositionCapital)}) goes into one new trade.`;
   if (config.strategy === "profit") {
     parts.push(`${evidence} Max profit ranks that profit per flip, not per hour, with a ${Math.round(config.horizonHours)}h deadline; a slow flip can win here and its time band is on its card. ${cap} Each card says when to re-check: if nothing has bought by then, re-check the live margin.`);
   } else if (config.strategy === "overnight") {
-    parts.push(`${evidence} Away buys for the whole absence and sells in the ${CAL.overnight_liquidation_hours}h window after you return. ${cap} Before you go: leave listed sell offers in place, and cancel Active buys that have not filled.`);
+    parts.push(`${evidence} Away buys for the whole absence and sells after you return: the plan is chosen on a ${CAL.overnight_liquidation_hours}h selling window, and what has not sold by then can stay listed for up to ${CAL.away_exit_hours}h after your return before you sell it at the going price. ${cap} Before you go: leave listed sell offers in place, and cancel Active buys that have not filled.`);
   } else {
-    parts.push(`${evidence} Active ranks that profit per hour the slot is held. ${cap} Times are a band, not a promise: TYPICAL is the median, and one trip in ten takes longer than the 90% figure. Each card says when to re-check: if nothing has bought by then, the forecast has failed — re-check the live margin and reprice or cancel instead of leaving it parked. Save a flip to get that reminder on its card.`);
+    parts.push(`${evidence} Active ranks that profit per hour the slot is held. ${cap} Times are a band, not a promise: TYPICAL is the median, and one trip in ten takes longer than the 90% figure. Each card says when to re-check: if nothing has bought by then, the forecast has failed — re-check the live margin and reprice or cancel instead of leaving it parked. Stock that has not sold when the buy is cancelled stays listed, for up to ${CAL.active_exit_hours}h after you placed the offer: selling it off at once is what cost most in the backtest. Save a flip to get these reminders on its card.`);
   }
   $("#plan-note").textContent = parts.join(" ");
 }
@@ -5961,7 +6080,7 @@ function showDetail(id) {
     `<strong>Why this ranks here:</strong> ${row.margin > 0 ? "positive executable spread after tax" : "no executable spread"}; ${row.pFill >= .5 ? "stronger" : row.pFill >= .25 ? "usable" : "weak"} full-quantity probability with partial fills counted separately; ${row.volume >= 1000 ? "dense" : "thin"} two-sided volume; ${row.executionQuality >= .70 ? "recently repeatable edge" : "no strong repeatability bonus"}; ${row.drift < -.02 ? "falling price raises adverse-selection risk" : "recent drift is manageable"}; ${confidenceLabel(row)} model confidence.`,
     `Quoted best case: <strong>${num(row.gross)} gp</strong>; expected completed quantity is ${num(Math.round(row.expectedSellQty))}.`,
     row.mode === "overnight"
-      ? `Away workflow: the buy rests for ${row.horizonHours}h${row.dipDepth > 0 ? `, ${pctOf(row.dipDepth)} under today's price so it only fills on a dip` : ""}, you collect on return, then sell for up to ${row.liquidationHours}h. Horizon EV is <strong>${formatGp(Math.round(row.rankingValue))} gp</strong> after ${formatGp(Math.round(row.downsideRisk))} gp of unsold-inventory stress risk.`
+      ? `Away workflow: the buy rests for ${row.horizonHours}h${row.dipDepth > 0 ? `, ${pctOf(row.dipDepth)} under today's price so it only fills on a dip` : ""}, you collect on return and list the sell: the plan counts on ${row.liquidationHours}h of selling, and what is unsold then can stay listed for up to ${CAL.away_exit_hours}h after your return. Horizon EV is <strong>${formatGp(Math.round(row.rankingValue))} gp</strong> after ${formatGp(Math.round(row.downsideRisk))} gp of unsold-inventory stress risk.`
       : row.mode === "profit"
       ? `Max profit: ranked on <strong>${formatGp(Math.round(row.rankingValue))} gp</strong> of risk-adjusted profit for this one offer, not per hour. Expected occupancy is ${formatDuration(row.expectedOccupancySeconds || row.totalSeconds)} (an unfinished trip is cancelled at ${Math.round(row.horizonHours)}h, ${num(Math.round(row.perSlotHour))} gp per slot-hour); ${formatGp(Math.round(row.downsideRisk))} gp of stress risk is subtracted for inventory still unsold then. One trip in ten takes longer than ${formatDuration(row.roundTripP90Seconds ?? row.totalSeconds)}.`
       : `A slot is time: expected occupancy is <strong>${formatDuration(row.expectedOccupancySeconds || row.totalSeconds)}</strong> (an unfinished trip is cancelled at ${Math.round(row.horizonHours)}h), producing ${num(Math.round(row.rankingValue))} gp per slot-hour. The ETA is a band, not a promise: one trip in ten takes longer than ${formatDuration(row.roundTripP90Seconds ?? row.totalSeconds)}.`,

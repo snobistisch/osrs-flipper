@@ -21,18 +21,19 @@ tax, buy limits, fill estimates, and risk-aware slot allocation.
 
 The planner uses eight GE slots for Members and three for Free-to-play. A
 flip gets bank only if its exact offer, replayed on the item's own last day
-of 5-minute trading, made money in both halves of that day; the funded sizes
+of 5-minute trading, made money in both halves of that day — and, for Max
+profit and Away, on its last week of 1-hour trading as well
+([evidence over days](docs/model.md#evidence-over-days)); the funded sizes
 are then chosen under the slot and the bank limit together, and the plan says
 which of the two decided it. That can leave slots or part of the bank
 unused. Active ranks that replayed profit per occupied slot-hour while you
-watch. The order size is a setting for every strategy: `careful` (the only
-one tested on held-out data) sizes each offer on a queue share of the volume
-that trades through its price, `balanced` and `large` (the default) on 15%
-and 30%. Real offers filled at about the `large` rate
+watch. The order size is a setting for every strategy: `careful` sizes each
+offer on a queue share of the volume that trades through its price,
+`balanced` and `large` (the default) on 15% and 30%. Real offers filled at about the `large` rate
 ([live fills](docs/model.md#live-fills)). Larger orders earn more if your
-offers fill quickly and lose more if they do not; for Max profit they earned
-less in the backtest even at that rate ([order size](docs/model.md#order-size);
-`--order-size` in `cli.py` and `agent.py`). Away
+offers fill quickly and lose more if they do not
+([order size](docs/model.md#order-size); `--order-size` in `cli.py` and
+`agent.py`). Away
 (next check in 1–12 hours, overnight included) estimates inventory bought
 while you are gone — including bids under today's price on items that
 measurably bounce back (a mean-reversion test with about 5% false positives on
@@ -40,6 +41,10 @@ random walks) — and a separate selling phase after you return.
 Max profit ranks risk-adjusted expected profit per flip — one buy offer of at
 most one buy limit, relisted as soon as it fills — with a 24-hour deadline; a
 slow flip can rank first, and its time band says how slow.
+When an Active or Away offer runs past its deadline, cancel the rest of the
+buy but leave what you bought listed — up to 12 hours after placing an
+Active offer, up to 16 hours after an Away return — before selling it at the
+going price ([why](docs/model.md#stock-that-missed-the-deadline)).
 **Merch** shows longer-term watchlist signals; **Crash** highlights price
 dislocations. The app provides guidance; all in-game orders are manual.
 
@@ -107,7 +112,8 @@ python3 -m venv .venv
 `--method`, `--strategy`, `--capital` and `--account` narrow it. Every result is produced under six fill assumptions, because
 public trades cannot say what a private offer would have filled. Method,
 results and limits are in the
-[November 2026 audit](docs/audit-2026-11.md) (in Dutch).
+[November 2026 audit](docs/audit-2026-11.md) (in Dutch), with the December
+2026 addendum on evidence over days and unsold stock.
 
 For the tick collector, trade journal, watch alerts, and storage details, see
 [Local tools and storage](docs/operations.md).
@@ -124,7 +130,7 @@ For the tick collector, trade journal, watch alerts, and storage details, see
 | `backtest/` | Walk-forward backtest on real price history |
 | `tests/` | Python regression tests and executable browser tests; `tests/fixtures/` holds a slice of real price history |
 | `docs/*.md` | Model, operations and development notes, and the November 2026 audit |
-| `docs/backtest-2026-11/` | Raw tables of the November 2026 backtest |
+| `docs/backtest-2026-11/`, `docs/backtest-2026-12/` | Raw tables of the November and December 2026 backtests |
 | `requirements-dev.txt` | numpy for the backtest, ruff for linting |
 | `skills/osrs-flipper/` | Agent usage and output contract |
 | `.github/workflows/` | Automated repository checks |

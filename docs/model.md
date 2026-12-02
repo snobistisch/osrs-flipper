@@ -59,7 +59,9 @@ The browser, the CLI and the agent choose the plan in the same way:
    gp of room inside the spread, no bot-supplied staples, and at most 25% of
    the bank in one new offer (the bank-risk setting).
 2. **Measured reach.** For the 45 leading candidates the item's own recent
-   5-minute buckets are read. An offer is credited only with volume that
+   5-minute buckets are read, on a regular grid: the last 365 closed
+   buckets, empty ones included ([one bucket is five minutes](#one-bucket-is-five-minutes)).
+   An offer is credited only with volume that
    traded at a price it *beats*: a buy at B with the instant-sells that went
    through below B, a sell at S with the instant-buys above S. Volume at
    exactly the offer's price counts for nothing by default
@@ -76,13 +78,16 @@ The browser, the CLI and the agent choose the plan in the same way:
    only after it was bought, and stock unsold at the deadline is sold at the
    going instant-sell price, less tax. This measures what a rate cannot: the
    buy that fills because the price fell through it and the sell that then
-   waits above the market.
+   waits above the market. A Max profit or Away offer that made money there
+   is replayed a second time, on its last week of 1-hour buckets
+   ([evidence over days](#evidence-over-days)).
 4. **Evidence before bank** (`filters.has_funding_evidence`). A row is funded
-   only if that replay made money in *both* halves of its window. An edge
-   that shows in one half came from one move of the price; requiring both
-   was the single largest gain in the backtest. Funded rows are ranked and
-   sized on the replayed result (the weaker half), in the strategy's own
-   unit: per slot-hour for Active, per flip for Away and Max profit.
+   only if that replay made money in *both* halves of its window, and for
+   Max profit and Away in both halves of the week as well. An edge that
+   shows in one half came from one move of the price; requiring both was the
+   single largest gain in the backtest. Funded rows are ranked and sized on
+   the replayed result (the weakest of what was measured), in the strategy's
+   own unit: per slot-hour for Active, per flip for Away and Max profit.
 5. **Slots and bank together.** The funded sizes are the ones that maximise
    that objective under both constraints (`engine.select_portfolio`, an exact
    small knapsack), with at most three rows from one family of related items
@@ -120,6 +125,120 @@ backtest reports are what a deliberately conservative simulator allows, not a
 profit forecast. Logging real offers with `journal.py` is what turns these
 assumptions into measurements.
 
+#### One bucket is five minutes
+
+`/timeseries` leaves out every bucket in which the item did not trade. Its
+365 five-minute points cover thirty hours of a busy item and two days of a
+thin one (measured on 1 December 2026: 31, 37, 48 and 52 hours for four
+items). The replay counts points as time, so until December 2026 a thin
+item's "24-hour" offer was played over a longer stretch than a day and its
+buy and sell were brought closer together than they were. Both clients now
+put the series on a regular grid first (`engine.regular_series`): the last
+365 closed buckets before the plan, an empty point where nothing traded. The
+backtest has always replayed on that grid (`backtest/panel.py`), so this is
+also what makes a live plan the plan the backtest measured.
+
+What the old series did to the plan was measured by feeding the pipeline of
+commit `00ce239` the newest 365 *traded* buckets instead of the newest 365
+buckets, on the tuning period of the December 2026 addendum (10 October – 17
+November 2026, bank 20m, members, order size large, mean bank gp/h over the
+six fill assumptions): Active 15.4k against 17.1k on the grid, Away 1.7k
+against 2.4k, Max profit 9.4k against 10.0k. The squeezed series did not help
+any of the three.
+
+#### Evidence over days
+
+Thirty hours of 5-minute buckets hold a 4-hour Active offer 53 times. They
+hold a 24-hour Max profit offer 13 times, and those 13 placements start
+within six hours of each other: the "older" and the "newer" half of that
+window are the same day. The gate that did most of the work for Active
+(step 4) was close to a single observation for Max profit, and the offers
+that passed it and then lost were of one kind — a thin item whose buy filled
+on a fall and whose sell was never reached.
+
+A Max profit or Away offer that passes its 5-minute replay is therefore
+replayed again on the item's last 168 one-hour buckets
+(`Calibration.long_replay_hours`, `filters._with_long_replay`): the same
+prices, quantity and deadline, a placement every two hours, 73 placements
+of a 24-hour offer across every weekday. The row keeps its 5-minute result
+and gains the weaker half of that week; what the plan counts is the weakest
+of the three. A row without the hourly series has no evidence over days and
+is not funded. The hourly series is requested only for rows the 5-minute
+replay let through.
+
+On the tuning period (mean bank gp/h over the six fill assumptions; minimum
+of the six in brackets):
+
+| replayed on | Max profit | Away | Active (12 days) |
+|---|---|---|---|
+| the 5-minute series only | 10.0k (−4.5k) | 2.4k (−3.9k) | 23.9k (−1.4k) |
+| + 72 hours of 1-hour buckets | 14.9k (−1.7k) | 4.0k (−1.3k) | 14.6k (3.1k) |
+| + 168 hours | **17.0k (0.2k)** | **4.7k (−0.2k)** | 12.0k (2.5k) |
+| + 336 hours | 15.6k (2.2k) | 3.9k (0.3k) | 9.7k (2.1k) |
+
+Max profit and Away gain, most at a week, and stop losing money under the
+least favourable assumptions; the share of Max profit offers that ended in
+a loss fell from 15% to 6% (`touch`, 30% share). Active loses half: an hour
+is too coarse a bucket for an offer that lives four, and its 5-minute
+series already holds it 53 times. So Active is not replayed there
+(`engine.long_replay_window`). Under API v2 the 1-hour series covers seven
+days, which is the 168 hours this needs.
+
+#### Stock that missed the deadline
+
+The plan is chosen on strict deadlines: an Active round trip in four hours,
+an Away sale within four hours of the return, and unsold stock sold at the
+going instant-sell price when they pass. That is a good way to *choose*
+offers, and it was the largest single loss when *followed*: a sell that is
+a few gp above the market at the deadline gives up the margin, the tax and
+the spread at once. Under the same plans, on the tuning period (mean of the
+six fill assumptions; Away with the week of evidence above):
+
+| unsold stock is sold at the going price | Active | | Away |
+|---|---|---|---|
+| at the planning deadline (4 h after placing) | 17.1k | 4 h after the return | 4.7k |
+| 8 h after placing | 22.2k | 8 h | 6.4k |
+| 12 h after placing | **22.5k** | 16 h | **7.6k** |
+| 24 h after placing | 21.8k | 24 h | 7.2k |
+
+So the buy is still cancelled at its deadline, but what was bought stays
+listed: until twelve hours after an Active offer was placed
+(`Calibration.active_exit_hours`), and for sixteen hours after an Away
+return (`away_exit_hours`) — through the next absence, if there is one. The
+cards, the saved-offer reminders, the CLI and the agent say so, and the
+backtest realises offers that way (`backtest.run.execution`). Letting the
+*planner* count on the longer wait was tried and was worse for Away (it
+funded slower items; 12 hours: −9.0k on a 12-day trial) and no better for
+Active. Max profit already has a day: with 36 hours it earned 16.8k
+against 16.9k.
+
+Both rules, and the week of evidence, were chosen on the tuning period and
+evaluated once, together, on a held-out fortnight (17 November – 1 December
+2026; mean bank gp/h over the six fill assumptions, against the tool as it
+ran live until then):
+
+| | before | now | difference [95% interval] | shown? |
+|---|---|---|---|---|
+| Active | 19.2k | 28.5k | +9.3k [5.5k .. 12.7k] | yes |
+| Away | 6.5k | 6.9k | +0.4k [−4.2k .. 5.2k] | no |
+| Max profit | 13.2k | 16.3k | +3.1k [−2.9k .. 9.3k] | no |
+
+Leaving Active stock listed is a demonstrated gain. For Max profit and Away
+the plan now made money under each of the six assumptions and fewer of
+their offers ended in a loss (12% → 7% and 13% → 2% under `touch`, 30%
+share), but the gain in the mean was not shown on two weeks, and under that
+assumption, the one nearest the live fills, both earned *less* there (32.6k
+against 37.9k, 13.0k against 16.1k): the week of evidence puts less of the
+bank to work (85% against 94%, 34% against 70%). It buys certainty with
+turnover. A second run of the same fortnight with the decision moments
+half an hour away gave larger gains in all three (against the plan of
+before on the regular grid: Active +7.9k, Away +2.3k, Max profit +6.5k,
+where the first run had +6.5k, +0.9k and +2.0k) — which says as much about
+how little two weeks pin down as about the rules.
+Setting `long_replay_hours` to 0 (in `engine.Calibration` and in `CAL` in
+`docs/index.html`) switches it off. Method, tables and limits are in the
+[December 2026 addendum](audit-2026-11.md#addendum-december-2026).
+
 #### Order size
 
 The Grand Exchange matches on price first: a sale executes against the highest
@@ -127,8 +246,8 @@ buy offer, a purchase against the lowest sell offer, and age only decides
 between offers at the *same* price (OSRS Wiki, *Grand Exchange*, read
 2026-11-16). Volume that traded through an offer's price therefore reached
 offers this one would have been served before, and the order size says how
-much of it the plan sizes on, in every strategy: `careful` (the queue share,
-the only value evaluated on held-out data), `balanced` (15%) and `large`
+much of it the plan sizes on, in every strategy: `careful` (the queue
+share), `balanced` (15%) and `large`
 (30%, the default since the [live fills](#live-fills) below), in the browser
 next to the strategy and as `--order-size` in `cli.py` and `agent.py`
 (`crossing_capture_share` for Active, `resting_capture_share` for Away and
@@ -196,9 +315,24 @@ side had not finished yet; it is the reason the default is `large`, not a
 measurement of the share.
 
 `python3 -m backtest run --method policy_x00 --method policy_x15 --method
-policy_x30` runs these settings; a new held-out period that starts on or after
-14 November 2026 has to be used once to evaluate them
-(`docs/audit-2026-11.md`, addendum).
+policy_x30` runs these settings. `careful` was the model of the November
+hold-out. On the held-out fortnight of December 2026 (17 November – 1
+December, the rules of that month, mean bank gp/h over the six fill
+assumptions, minimum in brackets) all three were run, without a test of
+their own:
+
+| | `careful` | `balanced` | `large` |
+|---|---|---|---|
+| Active | 9.7k (4.8k) | 20.6k (6.8k) | 28.5k (8.4k) |
+| Away | 3.2k (1.9k) | 5.4k (1.9k) | 6.9k (2.0k) |
+| Max profit | 13.9k (4.4k) | 16.5k (4.9k) | 16.3k (3.7k) |
+
+Larger orders earned more there in every strategy, and no longer lost where
+the real share is 3%: what used to turn a large order into a loss was the
+stock it had to sell off at the deadline or bought on thin evidence
+([stock that missed the deadline](#stock-that-missed-the-deadline),
+[evidence over days](#evidence-over-days)). The tables above this one are
+from before those rules.
 
 ### 1. A slot is time, not a container
 
@@ -231,7 +365,10 @@ Away reports the buy fill by return separately from liquidation.
 In Active the rate model sets `downside_risk` to 0: an unfinished trip is
 cancelled at the deadline and only its occupancy is charged. Stock left over
 is priced by the replay the plan ranks and sizes on, which sells whatever is
-unsold at the deadline at the last instant-sell price, after tax.
+unsold at the deadline at the last instant-sell price, after tax. That is
+how the offer is chosen, not what to do with it: the buy is cancelled at
+the deadline, and what was bought stays listed until twelve hours after the
+offer was placed ([stock that missed the deadline](#stock-that-missed-the-deadline)).
 
 ### 1b. How wide the time band is
 
@@ -294,6 +431,14 @@ of minutes, not hours.
   fills more slowly, and the optimiser never chooses it — dip bids therefore
   appear only after the 14-day check, and are labelled.
 
+- **A week of evidence.** The offer must have made money on the item's last
+  week of 1-hour buckets as well as on its last day of 5-minute ones
+  ([evidence over days](#evidence-over-days)).
+- **What has not sold in the selling window stays listed**, for up to
+  sixteen hours after the return, instead of being sold at the going price
+  ([stock that missed the deadline](#stock-that-missed-the-deadline)). The
+  plan itself is still chosen on the four-hour window.
+
 Away is also sized on the **14-day average rate** of each side rather than on
 the one live hour the snapshot happened to land in: an 8-hour absence spans a
 good part of the daily cycle. On the cached 1-hour series (5 items, 15 days)
@@ -328,13 +473,44 @@ another good flip. When it is not, the slow flip is the better trade.
   Away does.
 - **Never bids under the touch.** Dip bids are an Away tool for an offer
   nobody watches; a Max profit buy is relisted and repriced instead.
+- **A week of evidence.** Its 5-minute series holds a day-long offer only
+  once, so the offer is replayed on the item's last week of 1-hour buckets
+  too, and is funded only if it made money there as well
+  ([evidence over days](#evidence-over-days)).
 
-Whether this strategy's picks are good depends on something public data
-cannot settle. In the November 2026 backtest the plan of section 0 beat the
-rate-model per-flip ranking when an offer needs to beat the traded price to
-fill, and lost to it clearly when an offer at exactly the traded price fills
-as well; in the first case the rate-model ranking drew the bank down by 29%.
-Treat Max profit as the least validated of the three.
+**What makes it work**, measured on the tuning period of December 2026
+(the plan of before that month at order size large, 530 offers, under the
+fill assumption nearest the [live fills](#live-fills): `touch`, 30% share):
+
+- *It has the time.* Half of its offers completed, at 5.4% of the coins
+  spent on them, and 44% of that profit came from round trips that took
+  longer than eight hours. A completed Away offer earned 3.4%, a completed
+  Active offer 2.0%: a day lets an offer sit at the wide end of the spread
+  and still be reached on both sides.
+- *It is small against its day.* One buy limit, with 24 hours of volume to
+  sell it into.
+- *It puts the whole bank to work* (94%, against about half for Active),
+  and its offers keep working while nobody is at the Grand Exchange.
+- *What it lost, it lost on stock still unsold at the deadline*: 23% of its
+  offers had bought more than they sold by then, and they cost 9.9m against
+  the 43.0m the others made. One day of evidence could not tell those
+  offers apart; with a week it was 9% of offers and 4.8m against 38.6m, and
+  the share of offers that ended in a loss fell from 15% to 6%.
+
+The same loss is larger elsewhere, because the deadlines are shorter: 12%
+of Active offers had stock left after four hours, and it cost 21.2m against
+67.6m. That is what Active and Away take over from Max profit, as far as
+the backtest supports it — stock that missed their deadline stays listed
+instead of being sold off ([stock that missed the deadline](#stock-that-missed-the-deadline)).
+The week of evidence is what Max profit and Away gained.
+
+Whether this strategy's picks are good still depends on something public
+data cannot settle. In the November 2026 backtest the plan of section 0 beat
+the rate-model per-flip ranking when an offer needs to beat the traded price
+to fill, and lost to it clearly when an offer at exactly the traded price
+fills as well; in the first case the rate-model ranking drew the bank down
+by 29%. With the week of evidence it made money under each of the six fill
+assumptions on the tuning period, which it had not done before.
 
 Time is information here, not the ranking. Every pick still shows the
 P50/P80/P90 band, P(full trip within 24h), the re-check and cancel-by times,
@@ -633,6 +809,8 @@ The ones most worth fitting first, because they do the most work:
 |---|---|---|
 | `crossing_capture_share` | The share of the volume that trades strictly through an Active offer's price that reaches it. Default 0, the queue share below; plans set it from the order size: `careful` 0, `balanced` 15%, `large` (default) 30%. The largest single lever on order size. First live measurement: [live fills](#live-fills) | Journal: units filled over units that traded through the price while the offer was open |
 | `resting_capture_share` | The same for Away and Max profit offers, which nobody reprices. Default 0; the order size sets it like the Active share | The same, for offers left unwatched |
+| `long_replay_hours` | Hours of 1-hour buckets a Max profit or Away offer is replayed on as well (168). A policy, chosen on the tuning period; 72 and 336 were close | A new held-out period; journal: realised profit of offers by how they did over the week |
+| `active_exit_hours`, `away_exit_hours` | How long bought stock stays listed before the unsold rest is sold at the going price: 12 h after an Active offer was placed, 16 h after an Away return. A policy; 8–24 h gave about the same | Journal: what stock left listed past the deadline sold for, and how long it held its slot |
 | `competitors_at_touch` | Quiet-market floor of the queue share: you are one of 16 offers sharing the volume at your price | Journal: observed fill rate over volume at the offer's price |
 | `touch_fill_weight` | An offer at exactly the last traded price earns none of the volume traded there (0) | Journal: fill rate of offers at the traded price against offers one tick inside it |
 | `aggressiveness_scale` | How quickly price improvement reaches its capture ceiling | Journal: fill rate against distance from the touch |
@@ -697,7 +875,9 @@ The wiki's [acceptable use policy](https://prices.runescape.wiki) asks for a
 descriptive User-Agent and no per-item polling. The Python client sets one — if
 you fork or deploy this, change `USER_AGENT` in `api.py` so the wiki team can
 reach *you*. `/timeseries` is per-item and is only called for the selected
-item and for a shortlist of at most 45 items per plan, cached 30 minutes; the
+item and for a shortlist of at most 45 items per plan (their 6-hour and
+5-minute series, and the 1-hour series of the Max profit and Away rows that
+passed the 5-minute replay), cached 30 minutes; the
 bulk routes are polled no faster than their own cache TTLs, which is what
 `collect.py` respects too.
 
@@ -717,6 +897,8 @@ failures never switch. v2 `/timeseries` takes `lookback` instead of
 `timestep` (`5m` → `24h`, `1h` → `7d`, `6h` → `6m`, `24h` → `1y`), and a v2
 series is used only when the `timestep` it returns is the one asked for; v2
 averages carry two decimals, which both clients round half up to whole gp.
+A v2 1-hour series covers seven days, the 168 hours the week-long replay
+reads.
 The v2 path was built from the wiki documentation and one observed response
 and has not run against the live API. Its limit: on v2 the five-minute
 history is expected to cover 24 hours instead of about 30, so Max profit,

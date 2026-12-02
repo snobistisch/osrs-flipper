@@ -722,6 +722,66 @@ class ParityTests(unittest.TestCase):
                        json.dumps(self.recent(3, 40))))
         self.assertEqual(short, [None])
 
+    def test_regular_series_matches_exactly(self):
+        # The live shape: only traded buckets, some outside the window, one
+        # still open, a few malformed.
+        rng = random.Random(11)
+        raw = [point for point in self.recent(5, 700) if rng.random() < 0.4]
+        raw += [{"timestamp": NOW, "avgHighPrice": 5, "highPriceVolume": 1,
+                 "avgLowPrice": 4, "lowPriceVolume": 1}, None,
+                {"timestamp": "soon"}]
+        cases = [(raw, 300, 365, NOW), (raw, 300, 365, NOW + 299.5),
+                 (raw, 3600, 168, NOW - 7), ([], 300, 3, NOW)]
+        browser = js(*["regularSeries({}, {}, {}, {})".format(
+            json.dumps(points), step, count, now)
+            for points, step, count, now in cases])
+        for (points, step, count, now), other in zip(cases, browser):
+            python = engine.regular_series(points, step, count, now)
+            self.assertEqual(len(python), count)
+            self.assertEqual(python, other)
+
+    def test_week_long_replay_matches_exactly(self):
+        fields = (("placements", "placements"), ("mean_profit", "meanProfit"),
+                  ("completion_rate", "completionRate"),
+                  ("older_profit", "olderProfit"),
+                  ("newer_profit", "newerProfit"),
+                  ("stable_profit", "stableProfit"))
+        hourly = [dict(point, timestamp=NOW - (365 - index) * 3600)
+                  for index, point in enumerate(self.recent(6))]
+        cases = [dict(mode=mode, hours=hours, qty=qty)
+                 for mode, hours in (("overnight", 8.0), ("profit", 24.0))
+                 for qty in (40, 900)]
+        expressions = [
+            "replayOffer(regularSeries({points}, 3600, 168, {now}), {{buy:995, "
+            "sell:1012, qty:{qty}, buyShare:0.3, sellShare:0.3, "
+            "mode:\"{mode}\", horizonHours:{hours}, exempt:false, bond:false, "
+            "bucketHours:1, stride:LONG_REPLAY_STRIDE_BUCKETS}})".format(
+                points=json.dumps(hourly), now=NOW, **case) for case in cases]
+        for case, browser in zip(cases, js(*expressions)):
+            python = engine.replay_offer(
+                engine.regular_series(hourly, 3600, 168, NOW), buy=995,
+                sell=1_012, qty=case["qty"], buy_share=0.3, sell_share=0.3,
+                mode=case["mode"], horizon_hours=case["hours"],
+                bucket_hours=1.0, stride=engine.LONG_REPLAY_STRIDE_BUCKETS)
+            self.assertIsNotNone(python, case)
+            self.assertEqual(python.placements,
+                             73 if case["mode"] == "profit" else 79)
+            for field, key in fields:
+                self.assertEqual(getattr(python, field), browser[key],
+                                 "{} {}".format(case, field))
+        self.assertEqual(
+            js("[LONG_REPLAY_TIMESTEP, LONG_REPLAY_BUCKET_SECONDS, "
+               "LONG_REPLAY_STRIDE_BUCKETS, RECENT_SERIES_BUCKETS, "
+               "RECENT_SERIES_SECONDS, longReplayWindow(\"active\"), "
+               "longReplayWindow(\"overnight\"), "
+               "longReplayWindow(\"profit\")]")[0],
+            [engine.LONG_REPLAY_TIMESTEP, engine.LONG_REPLAY_BUCKET_SECONDS,
+             engine.LONG_REPLAY_STRIDE_BUCKETS, engine.RECENT_SERIES_BUCKETS,
+             engine.RECENT_SERIES_SECONDS,
+             engine.long_replay_window("active"),
+             engine.long_replay_window("overnight"),
+             engine.long_replay_window("profit")])
+
     def test_portfolio_selection_matches_exactly(self):
         rng = random.Random(5)
         cases = []
@@ -805,6 +865,8 @@ class PlanParityTests(unittest.TestCase):
             snapshot.activity_1h, config, t,
             fetch_history=lambda item_id: panel.history_6h(item_id, t),
             exempt=self.exempt, fetch_recent=series, fetch_reach=series,
+            fetch_long=lambda item_id: panel.recent_1h(
+                item_id, t, self.browser.LONG_HOURS),
             limit_used=None if limit_used is None else filters.LimitUsage(
                 items=dict(limit_used["items"]),
                 groups=dict(limit_used["groups"])))
@@ -825,7 +887,7 @@ class PlanParityTests(unittest.TestCase):
         funded = 0
         bindings = set()
         for strategy in ("active", "overnight", "profit"):
-            for t in (self.times[3], self.times[40]):
+            for t in (self.times[3], self.times[16]):
                 for capital in (2_000_000, 150_000):
                     python, javascript, result = self.plans(strategy, t, capital)
                     label = "{} t={} bank={}".format(strategy, t, capital)
@@ -844,6 +906,15 @@ class PlanParityTests(unittest.TestCase):
                         self.assertClose(row.replay.stable_profit,
                                          other["replayStable"], label,
                                          abs_tol=1e-6)
+                        # Away and Max profit rest on the week as well.
+                        if strategy == "active":
+                            self.assertIsNone(row.replay.long_profit, label)
+                            self.assertIsNone(other["replayWeek"], label)
+                        else:
+                            self.assertGreater(row.replay.long_profit, 0, label)
+                            self.assertClose(row.replay.long_profit,
+                                             other["replayWeek"], label,
+                                             abs_tol=1e-6)
                         self.assertClose(row.p_fill, other["pFill"], label)
                         self.assertEqual(row.plan_reason, other["reason"], label)
                     self.assertLessEqual(
@@ -898,7 +969,7 @@ class PlanParityTests(unittest.TestCase):
         for order_size in engine.ORDER_SIZES:
             for strategy in ("active", "overnight"):
                 python, javascript, _ = self.plans(
-                    strategy, self.times[3], 2_000_000, order_size=order_size)
+                    strategy, self.times[16], 2_000_000, order_size=order_size)
                 label = "{} {}".format(order_size, strategy)
                 self.assertTrue(python, label)
                 self.assertEqual(

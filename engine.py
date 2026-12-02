@@ -271,9 +271,9 @@ class Calibration:
 
     # Share of the volume that traded strictly THROUGH an Active offer's price
     # that reaches the offer (ORDER_SIZES sets it per plan). 0 means the queue
-    # share at the top of this class, and 0 is the only value evaluated on
-    # held-out data. Plans set it from DEFAULT_ORDER_SIZE (30%) unless asked
-    # otherwise.
+    # share at the top of this class. Plans set it from DEFAULT_ORDER_SIZE
+    # (30%) unless asked otherwise; all three order sizes were run on the
+    # held-out fortnight of December 2026 (docs/model.md, "Order size").
     # CALIBRATE: journal units filled / units that traded through the price
     # while the offer was open.
     crossing_capture_share: float = 0.0
@@ -286,7 +286,10 @@ class Calibration:
     # assumptions, for Away and for Max profit alike; at a true share of 30%,
     # the share real offers showed (docs/model.md, "Live fills"), 15% and 30%
     # earned about as much as the queue share in Away and less in Max profit.
-    # 0 = the queue share.
+    # That was before the week of evidence and the longer listing of December
+    # 2026; with them the larger sizes earned more for resting offers too, on
+    # the tuning period and on the held-out fortnight (docs/model.md, "Order
+    # size"). 0 = the queue share.
     resting_capture_share: float = 0.0
 
     # Human time per leg. Not a market property: placing an offer, returning to
@@ -443,6 +446,39 @@ class Calibration:
     # -- horizon ------------------------------------------------------------
     horizon_hours: float = float(WINDOW_HOURS)
 
+    # -- evidence over days, and patience on the sell ------------------------
+    # Hours of 1-hour buckets on which a Max profit or an Away offer is
+    # replayed as well as on its 5-minute series (long_replay_window).
+    # The 5-minute series holds thirty hours: 53 placements of a 4-hour
+    # Active offer, but 13 overlapping placements of a 24-hour Max profit
+    # offer, which is one observation. A week of hourly buckets gives the
+    # same offer 73 placements across every weekday. On the tuning period
+    # (10 October - 17 November 2026, bank 20m, members, order size large,
+    # mean bank gp/h over the six fill assumptions) Max profit went from 10.0k
+    # to 17.0k and Away from 2.4k to 4.7k; 72 and 336 hours gave 14.9k /
+    # 15.6k and 4.0k / 3.9k. On the held-out fortnight after it the gain was
+    # smaller and not significant (+3.1k and +0.4k), with half as many losing
+    # offers and less of the bank in play; under the most favourable fill
+    # assumption both earned less (docs/audit-2026-11.md, December addendum). Active is not replayed there: an hour is too coarse for a 4-hour
+    # offer, and it lost half of its profit on a 12-day trial. 0 = off.
+    # docs/audit-2026-11.md, addendum of December 2026.
+    long_replay_hours: float = 168.0
+    # How long bought stock may stay listed before what is unsold is sold at
+    # the going price: hours after an Active offer was placed, and hours
+    # after the return from an Away absence. The plan is still chosen on the
+    # strict deadlines (four hours for an Active round trip, a four-hour
+    # selling window for Away); these only say what to do with stock that
+    # missed them. Selling it off at once was the largest single loss in the
+    # backtest. On the tuning period, with nothing else changed, 8 / 12 / 24
+    # hours gave Active 22.2k / 22.5k / 21.8k against 17.1k, and 8 / 16 / 24
+    # hours after the return gave Away (with the week of evidence above)
+    # 6.4k / 7.6k / 7.2k against 4.7k. Max profit already has its day: 36
+    # hours changed nothing. On the held-out fortnight Active went from 22.0k
+    # to 28.5k with this rule (shown, p = 0.0002). A policy, not a market
+    # fact.
+    active_exit_hours: float = 12.0
+    away_exit_hours: float = 16.0
+
 
 DEFAULT_CALIBRATION = Calibration()
 
@@ -451,8 +487,9 @@ DEFAULT_CALIBRATION = Calibration()
 # they do not. The default is "large": seven real Away buy offers placed on
 # 18 November 2026 filled in their first 78 minutes about 5 times what the
 # queue share predicted for that time and about 0.9 times what 30% predicted
-# (docs/model.md, "Live fills"). Only "careful" has been tested on held-out
-# data (docs/audit-2026-11.md, addendum).
+# (docs/model.md, "Live fills"). "careful" was the model of the November
+# hold-out; on the December one the larger sizes earned more in every
+# strategy (docs/model.md, "Order size").
 ORDER_SIZES = {"careful": 0.0, "balanced": 0.15, "large": 0.30}
 DEFAULT_ORDER_SIZE = "large"
 
@@ -2308,6 +2345,59 @@ REACH_BUCKET_HOURS = 5.0 / 60.0
 REACH_MIN_BUCKETS = 12            # traded buckets per side, or no verdict
 
 
+RECENT_SERIES_BUCKETS = 365       # what /timeseries returns per request
+RECENT_SERIES_SECONDS = 300       # one 5-minute bucket
+
+
+def regular_series(points: List[dict], bucket_seconds: int, buckets: int,
+                   now: float) -> List[dict]:
+    """The last ``buckets`` closed buckets before ``now``, one point each.
+
+    /timeseries leaves out every bucket in which the item did not trade: 365
+    five-minute points of a thin item cover two days, not thirty hours
+    (measured on 1 December 2026: 31 to 52 hours for four items). The replay
+    counts points as time, so on such a series a 24-hour deadline was really
+    a longer one, and the thinner the item the longer. Here every bucket of
+    the window gets a point, an empty one where nothing traded, and points
+    outside the window are dropped. The backtest has always replayed on such
+    a grid (backtest/panel.py), so this is also what makes a live plan the
+    plan the backtest measured.
+    """
+    step = int(bucket_seconds)
+    last = int(now) // step * step - step      # start of the newest closed one
+    first = last - (int(buckets) - 1) * step
+    by_start: Dict[int, dict] = {}
+    for point in points or ():
+        if not isinstance(point, dict):
+            continue
+        timestamp = point.get("timestamp")
+        if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+            continue
+        start = int(timestamp) // step * step
+        if first <= start <= last:
+            by_start[start] = point
+    empty = {"avgHighPrice": None, "highPriceVolume": 0,
+             "avgLowPrice": None, "lowPriceVolume": 0}
+    return [by_start.get(start) or dict(empty, timestamp=start)
+            for start in range(first, last + step, step)]
+
+
+# The second replay, on days of 1-hour buckets (Calibration.long_replay_hours).
+LONG_REPLAY_TIMESTEP = "1h"
+LONG_REPLAY_BUCKET_SECONDS = 3600
+LONG_REPLAY_STRIDE_BUCKETS = 2    # a new placement every 2 hours
+
+
+def long_replay_window(mode: TradeMode,
+                       calibration: Calibration = DEFAULT_CALIBRATION) -> int:
+    """Hours of 1-hour buckets an offer of this strategy is replayed on as
+    well as on its 5-minute series; 0 for Active, whose 4-hour offers an
+    hourly bucket is too coarse to judge."""
+    if TradeMode(mode) is TradeMode.ACTIVE:
+        return 0
+    return max(0, int(calibration.long_replay_hours))
+
+
 @dataclass(frozen=True)
 class ReachView:
     """Recent traded prices and volumes per side, for one item."""
@@ -2390,10 +2480,17 @@ class ReplayView:
     # the price shows in one. The smaller of the two is the cautious figure.
     older_profit: float = 0.0
     newer_profit: float = 0.0
+    # The same cautious figure for the same offer replayed on days of 1-hour
+    # buckets (Max profit and Away); None = not replayed there.
+    long_profit: Optional[float] = None
 
     @property
     def stable_profit(self) -> float:
-        return min(self.older_profit, self.newer_profit)
+        """The weakest of what was measured: either half of the 5-minute
+        window and, where there is one, the replay over days."""
+        short = min(self.older_profit, self.newer_profit)
+        return short if self.long_profit is None else min(short,
+                                                          self.long_profit)
 
 
 REPLAY_MIN_PLACEMENTS = 8
@@ -2405,7 +2502,8 @@ def replay_offer(points: List[dict], *, buy: int, sell: int, qty: int,
                  horizon_hours: float,
                  tax_exempt: bool = False, bond: bool = False,
                  bucket_hours: float = REACH_BUCKET_HOURS,
-                 calibration: Calibration = DEFAULT_CALIBRATION
+                 calibration: Calibration = DEFAULT_CALIBRATION,
+                 stride: int = REPLAY_STRIDE_BUCKETS
                  ) -> Optional[ReplayView]:
     """Play one offer forward from many past start times.
 
@@ -2423,6 +2521,10 @@ def replay_offer(points: List[dict], *, buy: int, sell: int, qty: int,
     horizon; Away buys for the whole absence and sells in the liquidation
     window after it. Returns None with fewer than REPLAY_MIN_PLACEMENTS
     complete placements: too little past to judge the offer on.
+
+    ``points`` are taken as consecutive buckets of ``bucket_hours`` each
+    (regular_series makes them so); ``stride`` is the number of buckets
+    between two placements.
     """
     mode = TradeMode(mode)
     weight = calibration.touch_fill_weight
@@ -2450,7 +2552,7 @@ def replay_offer(points: List[dict], *, buy: int, sell: int, qty: int,
     unit_net = net_revenue(sell, tax_exempt, bond)
     profits, completions, bought_total, sold_total, losses = [], 0, 0.0, 0.0, 0
     slot_hours = 0.0
-    for start in range(0, len(buckets) - total + 1, REPLAY_STRIDE_BUCKETS):
+    for start in range(0, len(buckets) - total + 1, max(1, int(stride))):
         bought = sold = 0.0
         exit_price = 0
         occupied = total

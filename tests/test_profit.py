@@ -126,7 +126,8 @@ class ProfitQuantityTests(unittest.TestCase):
             {1: item(limit=700)}, {1: quote()}, {1: act_5m()}, {1: act_1h()},
             config, NOW, exempt=frozenset(),
             fetch_history=lambda _: series(30_000, 21600, 60),
-            fetch_reach=lambda _: series(400, 300, 365))
+            fetch_reach=lambda _: series(400, 300, 365),
+            fetch_long=lambda _: series(4_800, 3600, 365))
         row = result.rows[0]
         self.assertIs(row.trade_mode, PROFIT)
         self.assertGreater(row.allocated_quantity, 0)

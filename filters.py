@@ -844,12 +844,20 @@ def refine_with_history(
     breadth: int = 3,
     fetch_recent: Optional[Callable[[int], Optional[List[dict]]]] = None,
     fetch_reach: Optional[Callable[[int], Optional[List[dict]]]] = None,
+    fetch_long: Optional[Callable[[int], Optional[List[dict]]]] = None,
 ) -> ScreenResult:
     """Re-score the leading candidates against ~14 days of 6h history.
 
     ``fetch_reach`` returns an item's recent 5-minute buckets. When given,
     the fill rates of every shortlisted row are measured on them
     (engine.reach_view) instead of assumed from one hour's total volume.
+
+    ``fetch_long`` returns an item's 1-hour buckets. A Max profit or Away
+    offer that made money on the 5-minute replay is replayed on a week of
+    them as well (engine.long_replay_window), and counts for what the
+    weakest of the two measured. It is asked only for those rows; when it
+    is missing or returns nothing, such a row has no evidence over days
+    and is not funded.
 
     /timeseries is a per-item route the wiki forbids sweeping, so deep data is
     spent on a shortlist. The shortlist is deliberately wider than the number
@@ -865,6 +873,8 @@ def refine_with_history(
     """
     rows = list(result.rows)
     refined_count = 0
+    long_hours = engine.long_replay_window(config.trade_mode,
+                                           config.calibration)
     for index in _deep_targets(rows, max(0, top_k * breadth), config):
         row = rows[index]
         points = fetch_history(row.item_id)
@@ -877,11 +887,16 @@ def refine_with_history(
         refined_count += 1
         reach, recent_points = None, None
         if fetch_reach is not None:
-            recent_points = fetch_reach(row.item_id) or []
+            recent_points = _recent_series(fetch_reach(row.item_id), now)
             reach = engine.reach_view(recent_points)
         rescored = _rescore_with_history(row, view, config, now, reach)
         if reach is not None and rescored.buy_reach is not None:
             rescored = _with_replay(rescored, recent_points, config)
+            if long_hours > 0 and any(replay_profit(view) > 0
+                                      for _, view in rescored.replay_sizes):
+                rescored = _with_long_replay(
+                    rescored, fetch_long(row.item_id) if fetch_long else None,
+                    config, now, long_hours)
         long_execution = engine.execution_evidence_view(
             points, rescored.tax_exempt, rescored.margin,
             engine.HISTORY_BUCKET_HOURS,
@@ -899,6 +914,7 @@ def refine_with_history(
             points = fetch_recent(row.item_id)
             if not points:
                 continue
+            points = _recent_series(points, now)
             recent = engine.execution_evidence_view(
                 points, row.tax_exempt, row.margin, 5 / 60,
                 engine.RECENT_EXECUTION_HOURS, row.bond)
@@ -910,6 +926,12 @@ def refine_with_history(
     rows.sort(key=lambda r: r.ranking_value, reverse=True)
     return ScreenResult(rows=rows, funnel=result.funnel,
                         shrinkage=shrinkage, deep_checked=refined_count)
+
+
+def _recent_series(points: Optional[List[dict]], now: float) -> List[dict]:
+    """An item's 5-minute series on the regular grid the replay counts on."""
+    return engine.regular_series(points or [], engine.RECENT_SERIES_SECONDS,
+                                 engine.RECENT_SERIES_BUCKETS, now)
 
 
 DEEP_REFERENCE_SHARE = 1.0 / 3.0
@@ -966,9 +988,42 @@ def _with_replay(row: FlipRow, points: List[dict],
     return replace(row, replay=sizes[-1][1], replay_sizes=tuple(sizes))
 
 
+def _with_long_replay(row: FlipRow, points: Optional[List[dict]],
+                      config: FilterConfig, now: float, hours: int) -> FlipRow:
+    """Replay the row's offer on ``hours`` of 1-hour buckets as well, at each
+    size the 5-minute replay measured.
+
+    Thirty hours of 5-minute buckets hold a 24-hour offer once: its thirteen
+    placements start within six hours of each other, so "both halves" of that
+    window are the same day. A week of hourly buckets holds it on every
+    weekday. Each size keeps its 5-minute result and gains the weaker half of
+    the hourly one (ReplayView.long_profit); the plan counts the weakest of
+    them. No series, or too short a one, is no evidence: 0.
+    """
+    series = engine.regular_series(points or [],
+                                   engine.LONG_REPLAY_BUCKET_SECONDS, hours,
+                                   now)
+    sizes = []
+    for quantity, view in row.replay_sizes:
+        long_view = engine.replay_offer(
+            series, buy=row.buy, sell=row.sell, qty=quantity,
+            buy_share=row.buy_share, sell_share=row.sell_share,
+            mode=config.trade_mode, horizon_hours=config.horizon_hours,
+            tax_exempt=row.tax_exempt, bond=row.bond,
+            bucket_hours=engine.LONG_REPLAY_BUCKET_SECONDS
+            / engine.SECONDS_PER_HOUR,
+            calibration=config.calibration,
+            stride=engine.LONG_REPLAY_STRIDE_BUCKETS)
+        sizes.append((quantity, replace(
+            view, long_profit=(0.0 if long_view is None
+                               else long_view.stable_profit))))
+    return replace(row, replay=sizes[-1][1], replay_sizes=tuple(sizes))
+
+
 def replay_profit(view: engine.ReplayView) -> float:
-    """The replayed profit the policy counts, in gp per placement: the smaller
-    of the older and the newer half of the window."""
+    """The replayed profit the policy counts, in gp per placement: the
+    weakest of the older and the newer half of the 5-minute window and, for
+    Max profit and Away, of the week of 1-hour buckets."""
     return view.stable_profit
 
 
@@ -1135,7 +1190,8 @@ def _rescore_with_history(row: FlipRow, view: engine.HistoryView,
         mean_reverting=view.mean_reverting,
         half_life_hours=view.half_life_hours,
         ou_level=(engine.round_half_up(view.ou.level_gp)
-                  if view.ou is not None else None),
+                  if view.ou is not None and math.isfinite(view.ou.level_gp)
+                  else None),
         regime_score=view.regime_score,
         volume_1h_total=row.volume_1h_total,
         history_mean_volume=view.mean_volume,
@@ -1454,6 +1510,7 @@ def rank_flips(
     fetch_recent: Optional[Callable[[int], Optional[List[dict]]]] = None,
     fetch_reach: Optional[Callable[[int], Optional[List[dict]]]] = None,
     limit_used: Optional[LimitUsage] = None,
+    fetch_long: Optional[Callable[[int], Optional[List[dict]]]] = None,
 ) -> ScreenResult:
     """The whole pipeline: score, shrink, deep-check, filter, allocate.
 
@@ -1471,7 +1528,8 @@ def rank_flips(
     if fetch_history is not None and top_k > 0:
         result = refine_with_history(result, fetch_history, config, now, top_k,
                                      fetch_recent=fetch_recent,
-                                     fetch_reach=fetch_reach)
+                                     fetch_reach=fetch_reach,
+                                     fetch_long=fetch_long)
     result = apply_preferences(result, config)
     return allocate(result, config)
 

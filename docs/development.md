@@ -43,9 +43,9 @@ working from the repository root. To run one module:
 | `test_api.py`, `test_agent.py`, `test_journal.py` | API behavior, agent output/state, and trade outcomes |
 | `test_audit.py` | Regression cases for invalid data, arithmetic, archive integrity, and persistence |
 | `test_docs_port.py` | Shared Python/JavaScript constants and static browser guards |
-| `test_parity.py` | Executable Python/JavaScript parity: tax, fees, fills, scores, shrinkage, history, execution choice, rounding, reach, replay, portfolio selection, and the whole funded plan on a slice of real prices, equal to the gp (needs Node; skipped without it) |
-| `test_selection.py` | Measured reach, offer replay, slot-and-bank selection against brute force, the automatic profile, deep-check targeting and CLI overrides |
-| `test_backtest.py` | The backtest harness: no look-ahead, simulator rules, buy limits, balanced books, deterministic output |
+| `test_parity.py` | Executable Python/JavaScript parity: tax, fees, fills, scores, shrinkage, history, execution choice, rounding, reach, the regular series grid, replay (5-minute and week-long), portfolio selection, and the whole funded plan on a slice of real prices, equal to the gp (needs Node; skipped without it) |
+| `test_selection.py` | Measured reach, the regular series grid, offer replay, the week of evidence for Max profit and Away, slot-and-bank selection against brute force, the automatic profile, deep-check targeting and CLI overrides |
+| `test_backtest.py` | The backtest harness: no look-ahead, simulator rules, execution rules per strategy (and those of the `policy_before` baseline), buy limits, balanced books, deterministic output |
 | `browser.test.cjs` | Executable browser behavior and compilation of the complete inline script |
 
 Install `requirements-dev.txt` (numpy and ruff) to run the complete suite. The
@@ -74,7 +74,11 @@ is a slice of real OSRS Wiki price history, cut with
 Before changing the selection policy, run the backtest on the tuning period
 and compare against the `policy` result of the previous commit and against
 `random`; evaluate on the held-out period once, after the change is final
-([method](audit-2026-11.md)).
+([method](audit-2026-11.md)). `policy_before` is the policy and the
+execution rules of before December 2026 at order size large, kept as the
+baseline of that month's changes. Feed the pipeline test series whose
+timestamps end at the plan's `now`: it reads them on a regular grid
+(`engine.regular_series`) and drops what lies outside.
 
 Keep browser requests compatible with CORS: do not add a `User-Agent` header.
 The Python client supplies one; customize `USER_AGENT` in `api.py` when deploying

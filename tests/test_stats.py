@@ -22,6 +22,14 @@ class OLSTests(unittest.TestCase):
 
 
 class OUTests(unittest.TestCase):
+    def test_a_level_beyond_what_exp_can_hold_is_infinite_not_an_error(self):
+        # Found by the December 2026 hold-out run: a fit with almost no
+        # reversion put mu past 709 and one item stopped the whole plan.
+        fit = stats.OUFit(kappa=1e-9, mu=5_000.0, sigma=0.05, t_stat=-0.1,
+                          n=40, dt_days=0.25)
+        self.assertEqual(fit.level_gp, math.inf)
+        self.assertFalse(fit.mean_reverting)
+
     def test_recovers_mean_reversion_from_a_simulated_process(self):
         # Simulate dp = kappa*(mu - p)dt + sigma*dW on log prices.
         random.seed(7)

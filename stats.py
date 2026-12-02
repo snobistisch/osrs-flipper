@@ -139,7 +139,13 @@ class OUFit:
 
     @property
     def level_gp(self) -> float:
-        return math.exp(self.mu)
+        # A fit with almost no reversion puts mu = a / (1 - b) anywhere, also
+        # beyond what exp can hold: infinity then, as in the browser, not an
+        # OverflowError that stops the whole plan.
+        try:
+            return math.exp(self.mu)
+        except OverflowError:
+            return math.inf
 
     def expected_log_return(self, price: float, days: float) -> float:
         """Expected log return from mean reversion over `days`.

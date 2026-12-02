@@ -20,6 +20,8 @@ What the snapshot can and cannot reproduce:
   therefore noisier than this proxy, so the backtest *understates* the damage
   outlier prints do to the live tool.
 - ``/timeseries`` at 6h is rebuilt from complete, aligned 1-hour buckets.
+  At 5m and 1h it is the buckets themselves, empty ones included; the live
+  route leaves those out and engine.regular_series puts them back.
 - ``/mapping`` is today's: buy limits are assumed unchanged over the window.
 """
 from __future__ import annotations
@@ -254,6 +256,22 @@ class Panel:
                             float(self.a5["lv"][row, column]))
                 for row in range(first, closed)]
 
+
+    def recent_1h(self, item_id: int, t: int, hours: int = 365) -> List[dict]:
+        """The last ``hours`` complete 1-hour buckets before ``t``, oldest
+        first: what /timeseries at 1h would have returned, with the empty
+        buckets it leaves out still in place."""
+        column = self.column.get(int(item_id))
+        if column is None:
+            return []
+        closed = self.closed_1h(t)
+        first = max(0, closed - int(hours))
+        return [self._point(self.t0_1h + row * STEP_1H,
+                            float(self.a1["hp"][row, column]),
+                            float(self.a1["hv"][row, column]),
+                            float(self.a1["lp"][row, column]),
+                            float(self.a1["lv"][row, column]))
+                for row in range(first, closed)]
 
     # -- the future, for the fill simulator only ----------------------------
 

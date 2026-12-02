@@ -12,7 +12,8 @@
                                          capital,account,strategy,
                                          horizonHours,bankRiskPercent}}
         -> {"key":K,"targets":[item ids the app would fetch history for]}
-     {"op":"prepare","key":K,"history":{id:[6h points]},"recent":{id:[5m points]}}
+     {"op":"prepare","key":K,"history":{id:[6h points]},"recent":{id:[5m points]},
+                              "long":{id:[1h points]}}
         -> {"key":K,"scored":n,"eligible":n,"candidates":n}
            screen + 14-day check + automatic gates + plan ordering, kept in
            memory under K
@@ -109,6 +110,7 @@ const ALLOCATE = `((prepared, capital, slots, exclude) => {
     reason: row.planReason ?? null,
     replayProfit: row.replay ? row.replay.meanProfit : null,
     replayStable: row.replay ? row.replay.stableProfit : null,
+    replayWeek: row.replay ? row.replay.longProfit : null,
     replayDone: row.replay ? row.replay.completionRate : null,
   }));
 })`;
@@ -137,6 +139,9 @@ async function handle(request) {
     }
     for (const [id, data] of Object.entries(request.recent || {})) {
       store.set(`osrs-flipper.ts.5m.${id}`, JSON.stringify({ at, data }));
+    }
+    for (const [id, data] of Object.entries(request.long || {})) {
+      store.set(`osrs-flipper.ts.1h.${id}`, JSON.stringify({ at, data }));
     }
     const context = makeContext(store, new Set());
     const result = await vm.runInContext(PREPARE, context)(snapshot);

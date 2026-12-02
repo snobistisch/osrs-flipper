@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import engine
+
 try:
     import numpy as np
 except ImportError:                      # the CLI and agent stay stdlib-only
@@ -217,6 +219,55 @@ class ScheduleAndMetricTests(unittest.TestCase):
             self.assertTrue(all(t + lifetime * 3600 <= panel.end for t in hold))
             self.assertEqual(run.segments(panel, strategy, "tune"),
                              run.segments(panel, strategy, "tune"))
+
+    def test_execution_rules_per_strategy_and_for_the_baseline(self):
+        calibration = engine.DEFAULT_CALIBRATION
+        # Active: two hours of buying, the sell listed until twelve hours.
+        active = run.execution("active")
+        self.assertEqual(active["horizon_hours"], calibration.active_exit_hours)
+        self.assertAlmostEqual(
+            active["horizon_hours"] * active["buy_cutoff_fraction"], 2.0)
+        self.assertEqual(run.execution("active", before=True),
+                         {"horizon_hours": 4.0, "buy_cutoff_fraction": 0.5})
+        self.assertEqual(run.execution("overnight"),
+                         {"horizon_hours": 8.0, "liquidation_hours":
+                          calibration.away_exit_hours})
+        self.assertEqual(run.execution("overnight", before=True)
+                         ["liquidation_hours"],
+                         calibration.overnight_liquidation_hours)
+        self.assertEqual(run.execution("profit"), run.execution("profit", True))
+        for strategy, (mode, _, lifetime, _) in run.STRATEGIES.items():
+            for before in (False, True):
+                sim = SimConfig(mode=mode, **run.execution(strategy, before))
+                total = sim.horizon_hours + (sim.liquidation_hours
+                                             if mode == "overnight" else 0.0)
+                self.assertLessEqual(total, lifetime, strategy)
+        self.assertTrue(rankers.METHODS["policy_before"].before)
+        self.assertFalse(rankers.METHODS["policy"].before)
+        self.assertNotIn("policy_before", rankers.DEFAULT_METHODS)
+
+    def test_a_late_sell_is_kept_listed_under_the_new_rules_only(self):
+        # Sellers trade through the bid in the first hour; buyers reach the
+        # ask only between hour six and seven. Sold off at four hours it is
+        # a loss, left listed it is the margin.
+        buckets = 12 * 24
+        lp = [100] * buckets
+        lv = [50 if i < 12 else 0 for i in range(buckets)]
+        hp = [110 if 72 <= i < 84 else 104 for i in range(buckets)]
+        hv = [50] * buckets
+        panel = one_item(lp, lv, hp, hv)
+        offer = Offer(item_id=7, buy=101, sell=109, qty=20)
+        outcomes = {before: simulate.simulate(
+            panel, offer, panel.start, SimConfig(
+                mode="active", capture=1.0, strict=True,
+                **run.execution("active", before)))
+            for before in (False, True)}
+        self.assertEqual(outcomes[True].sold, 0)
+        self.assertLess(outcomes[True].pnl, 0)
+        self.assertEqual(outcomes[False].sold, 20)
+        self.assertAlmostEqual(outcomes[False].pnl, 20 * (109 - 2 - 101))
+        self.assertGreater(outcomes[False].slot_hours,
+                           outcomes[True].slot_hours)
 
     def test_bank_frees_slots_on_release_and_tracks_the_buy_limit(self):
         bank = run.Bank(1000, slots=2)

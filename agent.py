@@ -328,6 +328,14 @@ def rank(client: api.WikiClient, capital: int,
         except api.ApiError:
             return None
 
+    def fetch_long(item_id):
+        # The week of 1-hour buckets Max profit and Away offers are replayed
+        # on as well; asked only for rows the 5-minute replay let through.
+        try:
+            return client.timeseries(item_id, engine.LONG_REPLAY_TIMESTEP)
+        except api.ApiError:
+            return None
+
     try:
         return filters.rank_flips(
             items, quotes, activity_5m, activity_1h, config, now=time.time(),
@@ -335,6 +343,7 @@ def rank(client: api.WikiClient, capital: int,
             exempt=exempt, volume_lookup=volume_lookup,
             fetch_recent=fetch_recent if deep > 0 else None,
             fetch_reach=fetch_recent if deep > 0 else None,
+            fetch_long=fetch_long if deep > 0 else None,
             limit_used=journal.recent_limit_usage())
     finally:
         if store is not None:
@@ -365,6 +374,15 @@ def _seconds(value: float) -> Optional[int]:
     return round(value) if math.isfinite(value) else None
 
 
+def _keep_listed_hours(mode: engine.TradeMode) -> Optional[float]:
+    calibration = engine.DEFAULT_CALIBRATION
+    if mode is engine.TradeMode.ACTIVE:
+        return calibration.active_exit_hours
+    if mode is engine.TradeMode.OVERNIGHT:
+        return calibration.away_exit_hours
+    return None
+
+
 def flip_to_dict(row: filters.FlipRow) -> dict:
     """The fields an agent can act on. Not every field — a wall of floats is
     harder to reason about than a short list of the ones that decide."""
@@ -391,6 +409,11 @@ def flip_to_dict(row: filters.FlipRow) -> dict:
         "expected_occupancy_seconds": _seconds(row.expected_occupancy_seconds),
         "reprice_check_seconds": _seconds(row.reprice_check_seconds),
         "cancel_by_seconds": _seconds(row.cancel_by_seconds),
+        # How long bought stock may stay listed before the unsold rest is
+        # sold at the going price: hours after placing an Active offer,
+        # hours after the return for Away. Null for Max profit, whose
+        # deadline is horizon_hours.
+        "keep_sell_listed_hours": _keep_listed_hours(row.trade_mode),
         "p_fill": round(row.p_fill, 3),
         "p_stranded": round(row.p_stranded, 3),
         "downside_risk_gp": round(row.downside_risk_gp),
@@ -409,6 +432,10 @@ def flip_to_dict(row: filters.FlipRow) -> dict:
             "completion_rate": round(row.replay.completion_rate, 3),
             "loss_rate": round(row.replay.loss_rate, 3),
             "placements": row.replay.placements,
+            # Max profit and Away: the weaker half of the same offer replayed
+            # on the last week of 1-hour buckets. Null where not replayed.
+            "profit_week": (None if row.replay.long_profit is None
+                            else round(row.replay.long_profit)),
         },
         "buy_reach": None if row.buy_reach is None else round(row.buy_reach, 3),
         "sell_reach": (None if row.sell_reach is None
@@ -838,11 +865,11 @@ def build_parser() -> argparse.ArgumentParser:
                        default=engine.DEFAULT_OVERNIGHT_HOURS)
     flips.add_argument("--order-size", choices=list(engine.ORDER_SIZES),
                        default=engine.DEFAULT_ORDER_SIZE,
-                       help="order size: careful (tested on held-out "
-                            "data), balanced or large (default, the rate "
-                            "real offers filled at). Larger orders earn "
-                            "more if offers fill quickly and lose more if "
-                            "they do not")
+                       help="order size: careful, balanced or large "
+                            "(default, the rate real offers filled at). "
+                            "Larger orders earn more if offers fill quickly "
+                            "and lose more if they do not; on the held-out "
+                            "fortnight of December 2026 they earned more")
     flips.add_argument("--top", type=_non_negative_int, default=10)
     flips.add_argument("--deep", type=_non_negative_int, default=15,
                        help="candidates to deep-check against 14d history")

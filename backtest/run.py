@@ -17,10 +17,13 @@ flips block a slot, expensive ones block coins, quick ones recycle both, and
 one number — the bank's realised gp per hour — arbitrates between objectives
 that a per-offer comparison cannot rank without choosing the answer first.
 
-Step and deadline per strategy (STRATEGIES): Active re-plans free slots every
-half hour and gives an offer four hours; Max profit every four hours with a
-24-hour deadline; Away places once per 12-hour cycle (8 hours away, then the
-4-hour selling window), so its bank is flat again before each decision.
+Step and deadline per strategy (STRATEGIES, execution): Active re-plans free
+slots every half hour; an offer buys for two hours and what it bought may
+stay listed until twelve hours after it was placed. Max profit re-plans
+every four hours with a 24-hour deadline. Away places once per 12-hour cycle
+(8 hours away, 4 hours at the Grand Exchange); what was bought may stay
+listed for sixteen hours after the return, so a slot can still be taken at
+the next decision.
 
 Buy limits are tracked per bank: an item is not offered again while its
 offer is open, and a new offer is cut to what the item's four-hour limit has
@@ -61,13 +64,41 @@ SEGMENT_DAYS = 3.5
 LIMIT_COOLDOWN = engine.WINDOW_HOURS * 3600
 WARMUP_SECONDS = 31 * 3600
 
-# strategy -> (trade mode, offer horizon h, hours until the slot is surely
+# strategy -> (trade mode, planning horizon h, hours until the slot is surely
 #              free, hours between planning steps)
 STRATEGIES = {
-    "active": ("active", 4.0, 4.0, 0.5),
-    "overnight": ("overnight", 8.0, 12.0, 12.0),   # 8h away + 4h selling
+    # An Active sell may rest until active_exit_hours after the offer.
+    "active": ("active", 4.0,
+               engine.DEFAULT_CALIBRATION.active_exit_hours, 0.5),
+    # 8h away, then away_exit_hours for what was bought to sell; a new plan
+    # every 12 hours all the same, into the slots that are free by then.
+    "overnight": ("overnight", 8.0,
+                  8.0 + engine.DEFAULT_CALIBRATION.away_exit_hours, 12.0),
     "profit": ("profit", 24.0, 24.0, 4.0),
 }
+
+def execution(strategy: str, before: bool = False) -> Dict[str, float]:
+    """The SimConfig fields that say how one strategy's offer is worked: how
+    long the buy stays open and when unsold stock is sold at the going price.
+
+    Active: the buy is open for half the four-hour planning window, the sell
+    until ``active_exit_hours`` after the offer was placed. Away: the buy is
+    open for the absence, the sell for ``away_exit_hours`` after the return.
+    Max profit: twelve hours of buying inside its 24. ``before`` gives the
+    rules of before December 2026, for the baseline.
+    """
+    mode, horizon, _, _ = STRATEGIES[strategy]
+    calibration = engine.DEFAULT_CALIBRATION
+    if mode == "active":
+        exit_hours = horizon if before else calibration.active_exit_hours
+        return {"horizon_hours": exit_hours,
+                "buy_cutoff_fraction": horizon / 2.0 / exit_hours}
+    if mode == "overnight":
+        return {"horizon_hours": horizon,
+                "liquidation_hours": (
+                    calibration.overnight_liquidation_hours if before
+                    else calibration.away_exit_hours)}
+    return {"horizon_hours": horizon}
 CAPTURES = (0.03, 0.10, 0.30)
 
 
@@ -122,7 +153,10 @@ def segments(panel: Panel, strategy: str, period: str, seed: int = SEED,
     length = max(step, int(segment_days * DAY) // step * step)
     out = []
     start = begin
-    while start + step <= end:
+    # A window shorter than one planning step still holds a decision: ``end``
+    # already leaves room for the offer's whole life. (With Away stock listed
+    # for sixteen hours, the test fixture has room for exactly one.)
+    while start < end:
         # A seeded 0-55 minute offset: the live hour bucket is on average half
         # an hour stale, so decisions must not all sit exactly on the hour.
         jitter = rng.randrange(0, 12) * STEP_5M
@@ -257,8 +291,9 @@ def run_segment(panel: Panel, strategy: str, times: Sequence[int], capital: int,
             candidates = method.candidates(context)
             for variant, bank in banks[name].items():
                 if bank.free_slots > 0 and bank.cash >= 1:
-                    sim = simulate.SimConfig(mode=mode, horizon_hours=horizon,
-                                             seed=seed, **variants[variant])
+                    sim = simulate.SimConfig(
+                        mode=mode, seed=seed, **variants[variant],
+                        **execution(strategy, method.before))
                     for plan in method.allocate(candidates, context,
                                                 int(bank.cash), bank.free_slots,
                                                 bank.excluded(limits)):

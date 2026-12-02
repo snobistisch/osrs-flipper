@@ -63,9 +63,14 @@ compare a profit `ranking_value` with an active one: different units.
 ten takes longer), plus `p_fill`: the chance the whole quantity is bought and
 sold within `horizon_hours`. All three come from one distribution. Tell the
 player to re-check the live margin and reprice or cancel if nothing has bought
-after `reprice_check_seconds`, and to cancel what is left at
-`cancel_by_seconds`. `round_trip_seconds` equals the median and is kept only
-for older consumers.
+after `reprice_check_seconds`. At `cancel_by_seconds` a profit pick is
+cancelled, whatever is left. An active pick is not: the rest of the *buy* is
+cancelled, and what was bought stays listed at the sell price until
+`keep_sell_listed_hours` (12) after the offer was placed; only then is the
+unsold rest sold at the going price. For an Away pick the same field (16) is
+counted from the player's return. Selling stock off at the deadline was the
+largest single loss in the backtest, so do not advise it earlier.
+`round_trip_seconds` equals the median and is kept only for older consumers.
 
 **`replay` is the evidence a funded row rests on.** Before a row gets any
 bank, its exact offer (prices, quantity, deadline) is replayed on the item's
@@ -74,9 +79,12 @@ its price, a sell only where buyers traded above it, and stock unsold at the
 deadline is sold at the going instant-sell price. `replay.profit` is the mean
 result per offer, `profit_older_half` and `profit_newer_half` the same for
 the two halves of that window, `completion_rate` how often the whole quantity
-went round, `loss_rate` how often it lost money. A row is funded only when
-both halves were profitable, and for such a row `expected_profit` and the
-ranking are that replayed result (the weaker half), not margin times
+went round, `loss_rate` how often it lost money. For `profit` and
+`overnight` rows `profit_week` is the same offer replayed on the item's last
+week of 1-hour trading (its weaker half; `null` for active rows and where it
+was not replayed). A row is funded only when both halves, and the week where
+there is one, were profitable, and for such a row `expected_profit` and the
+ranking are the weakest of those results, not margin times
 quantity. `replay: null` means the item's recent buckets were not read; such
 a row is never funded. `plan_reason` says whether slots or the bank decided
 the plan; pass it on in one sentence.

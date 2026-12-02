@@ -23,6 +23,8 @@ RUNNER = Path(__file__).resolve().parent.parent / "tests" / "js_plan.cjs"
 # The live /timeseries route returns 365 five-minute buckets; the app reads
 # its recent-execution evidence, its reach and its replay from that one series.
 RECENT_HOURS = 365 / 12.0
+# The same route at 1h returns 365 one-hour buckets, for the week-long replay.
+LONG_HOURS = 365
 
 
 def snapshot_payload(snapshot: Snapshot, capital: int, account: str,
@@ -105,7 +107,10 @@ class BrowserPlanner:
                         for item_id in targets},
             "recent": {str(item_id): panel.recent_5m(item_id, snapshot.now,
                                                      RECENT_HOURS)
-                       for item_id in targets}})
+                       for item_id in targets},
+            "long": {str(item_id): panel.recent_1h(item_id, snapshot.now,
+                                                   LONG_HOURS)
+                     for item_id in targets}})
         return self._key
 
     def allocate(self, key: int, capital: int, slots: int,

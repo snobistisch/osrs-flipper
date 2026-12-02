@@ -217,7 +217,8 @@ class AuditOctober2026Tests(unittest.TestCase):
         row = filters.rank_flips(
             items, quotes, {}, activity, config, self.NOW,
             fetch_history=lambda _: series(300_000, 21600, 60),
-            fetch_reach=lambda _: series(4_000, 300, 365)).rows[0]
+            fetch_reach=lambda _: series(4_000, 300, 365),
+            fetch_long=lambda _: series(48_000, 3600, 365)).rows[0]
         unit = row.buy + row.bond_fee
         self.assertGreater(row.bond_fee, 0)
         self.assertGreater(row.allocated_quantity, 0)

@@ -19,7 +19,9 @@ NOW = 1_785_000_000
 
 
 def bucket(index, low, low_volume, high, high_volume):
-    return {"timestamp": NOW - (400 - index) * 300, "avgLowPrice": low,
+    # Bucket 364 is the newest one closed at NOW: a series of 365 is exactly
+    # the window the pipeline reads (engine.regular_series).
+    return {"timestamp": NOW - (365 - index) * 300, "avgLowPrice": low,
             "lowPriceVolume": low_volume, "avgHighPrice": high,
             "highPriceVolume": high_volume}
 
@@ -207,6 +209,175 @@ class SelectPortfolioTests(unittest.TestCase):
         # Exact up to the coin step: with these small banks the step is one
         # coin, so the optimum itself must be found every time.
         self.assertGreaterEqual(worst, 1.0 - 1e-12)
+
+
+class RegularSeriesTests(unittest.TestCase):
+    """/timeseries leaves out buckets without trades; the replay counts
+    buckets as time."""
+
+    def test_every_bucket_of_the_window_gets_a_point(self):
+        # A thin item: one traded bucket in six, 365 of them: 182 hours.
+        traded = [dict(bucket(0, 100, 5, 110, 5),
+                       timestamp=NOW - 300 - i * 1800) for i in range(365)]
+        traded.reverse()
+        series = engine.regular_series(traded, 300, 365, NOW)
+        self.assertEqual(len(series), 365)
+        self.assertEqual(series[-1]["timestamp"], NOW - 300)
+        self.assertEqual(series[0]["timestamp"], NOW - 365 * 300)
+        self.assertEqual({b["timestamp"] - a["timestamp"]
+                          for a, b in zip(series, series[1:])}, {300})
+        kept = [point for point in series if point["lowPriceVolume"]]
+        self.assertEqual(len(kept), 61)        # 365 buckets / 6, not 365
+        self.assertTrue(all(point["avgLowPrice"] is None
+                            and point["highPriceVolume"] == 0
+                            for point in series if not point["lowPriceVolume"]))
+
+    def test_the_bucket_still_open_and_older_ones_are_left_out(self):
+        points = [dict(bucket(0, 100, 5, 110, 5), timestamp=stamp)
+                  for stamp in (NOW - 400 * 300, NOW - 300, NOW, NOW + 300)]
+        series = engine.regular_series(points + [None, {"timestamp": "x"}],
+                                       300, 365, NOW + 120)
+        self.assertEqual([p["timestamp"] for p in series if p["lowPriceVolume"]],
+                         [NOW - 300])
+        self.assertEqual(engine.regular_series([], 300, 4, NOW),
+                         engine.regular_series(None, 300, 4, NOW))
+
+    def test_a_series_already_on_the_grid_comes_back_unchanged(self):
+        self.assertEqual(engine.regular_series(flat(count=365), 300, 365, NOW),
+                         flat(count=365))
+
+    def test_a_thin_item_is_no_longer_given_a_longer_deadline(self):
+        # Sellers come by every two hours, buyers an hour after them. Read
+        # as consecutive buckets, the two are five minutes apart and a
+        # one-hour offer always completes; on the clock it never has the time.
+        def stamp(visit, minutes):
+            return NOW - 300 - visit * 7200 - minutes * 60
+        raw = sorted(
+            [dict(bucket(0, 100, 50, None, 0), timestamp=stamp(v, 60))
+             for v in range(30)]
+            + [dict(bucket(0, None, 0, 110, 50), timestamp=stamp(v, 0))
+               for v in range(30)], key=lambda point: point["timestamp"])
+        offer = dict(buy=101, sell=109, qty=10, buy_share=1.0, sell_share=1.0,
+                     mode=engine.TradeMode.ACTIVE, horizon_hours=1.0)
+        squeezed = engine.replay_offer(raw, **offer)
+        on_the_clock = engine.replay_offer(
+            engine.regular_series(raw, 300, 365, NOW), **offer)
+        self.assertGreater(squeezed.completion_rate, 0.9)
+        self.assertEqual(on_the_clock.completion_rate, 0.0)
+
+
+def hourly(count=365, low=100, high=110, volume=4800):
+    return [{"timestamp": NOW - (count - i) * 3600, "avgLowPrice": low,
+             "lowPriceVolume": volume, "avgHighPrice": high,
+             "highPriceVolume": volume} for i in range(count)]
+
+
+class LongReplayTests(unittest.TestCase):
+    """Max profit and Away offers also have to hold up on a week of 1-hour
+    buckets; Active offers are not asked to."""
+
+    def test_only_resting_strategies_are_replayed_over_days(self):
+        self.assertEqual(engine.long_replay_window(engine.TradeMode.ACTIVE), 0)
+        self.assertEqual(engine.long_replay_window(engine.TradeMode.PROFIT), 168)
+        self.assertEqual(
+            engine.long_replay_window(engine.TradeMode.OVERNIGHT), 168)
+        off = replace(engine.DEFAULT_CALIBRATION, long_replay_hours=0.0)
+        self.assertEqual(
+            engine.long_replay_window(engine.TradeMode.PROFIT, off), 0)
+
+    def test_a_week_of_hourly_buckets_holds_a_day_long_offer_73_times(self):
+        offer = dict(buy=101, sell=109, qty=10, buy_share=0.5, sell_share=0.5,
+                     mode=engine.TradeMode.PROFIT, horizon_hours=24.0)
+        week = engine.replay_offer(
+            hourly(168), bucket_hours=1.0,
+            stride=engine.LONG_REPLAY_STRIDE_BUCKETS, **offer)
+        self.assertEqual(week.placements, 73)
+        # Thirty hours of 5-minute buckets: thirteen, six hours end to end.
+        self.assertEqual(engine.replay_offer(flat(count=365), **offer)
+                         .placements, 13)
+        self.assertAlmostEqual(week.stable_profit, 60.0)
+
+    def test_the_weakest_measurement_counts(self):
+        view = engine.replay_offer(flat(), buy=101, sell=109, qty=10,
+                                   buy_share=0.5, sell_share=0.5,
+                                   mode=engine.TradeMode.ACTIVE,
+                                   horizon_hours=4.0)
+        self.assertIsNone(view.long_profit)
+        self.assertAlmostEqual(view.stable_profit, 60.0)
+        self.assertAlmostEqual(
+            replace(view, long_profit=12.5).stable_profit, 12.5)
+        self.assertAlmostEqual(
+            replace(view, long_profit=500.0).stable_profit, 60.0)
+        self.assertLess(replace(view, long_profit=-3.0).stable_profit, 0)
+
+    def plan(self, mode, long_series, calibration=None):
+        self.asked = []
+        items = {1: Item(1, "Steady", True, 1000, 1, None),
+                 2: Item(2, "Fluke", True, 1000, 1, None)}
+        quotes = {i: Quote(110, NOW - 30, 100, NOW - 30) for i in items}
+        activity = {i: Activity(110, 4000, 100, 4000) for i in items}
+        history = [{"timestamp": NOW - (60 - i) * 21600, "avgHighPrice": 110,
+                    "highPriceVolume": 20000, "avgLowPrice": 100,
+                    "lowPriceVolume": 20000} for i in range(60)]
+        config = filters.FilterConfig(
+            capital=1_000_000, trade_mode=mode,
+            calibration=calibration or engine.with_order_size(
+                engine.DEFAULT_CALIBRATION, "large"))
+
+        def recent(item_id):
+            # The fluke fails on its own 5-minute series already.
+            return (flat(count=365, volume=400) if item_id == 1 else
+                    [bucket(i, 100, 400, 102, 400) for i in range(365)])
+
+        def long(item_id):
+            self.asked.append(item_id)
+            return long_series
+
+        result = filters.screen(items, quotes, activity, activity, config, NOW)
+        result = filters.refine_with_history(
+            result, lambda _: history, config, NOW, fetch_reach=recent,
+            fetch_long=long if long_series != "absent" else None)
+        return {row.name: row for row in filters.allocate(result, config).rows}
+
+    def test_a_good_week_funds_the_offer_and_is_asked_only_where_needed(self):
+        for mode in (engine.TradeMode.PROFIT, engine.TradeMode.OVERNIGHT):
+            rows = self.plan(mode, hourly())
+            self.assertGreater(rows["Steady"].allocated_quantity or 0, 0, mode)
+            self.assertIsNotNone(rows["Steady"].replay.long_profit)
+            self.assertGreater(rows["Steady"].replay.long_profit, 0)
+            self.assertFalse(rows["Fluke"].allocated_quantity)
+            # The fluke's 5-minute replay lost already: no request for it.
+            self.assertEqual(self.asked, [1], mode)
+
+    def test_a_week_in_which_buyers_never_paid_the_price_funds_nothing(self):
+        # The last day looked fine; over the week buyers paid 104 at most.
+        for mode in (engine.TradeMode.PROFIT, engine.TradeMode.OVERNIGHT):
+            rows = self.plan(mode, hourly(high=104))
+            steady = rows["Steady"]
+            self.assertGreater(min(steady.replay.older_profit,
+                                   steady.replay.newer_profit), 0)
+            self.assertLessEqual(steady.replay.long_profit, 0)
+            self.assertFalse(steady.allocated_quantity, mode)
+            self.assertFalse(filters.has_funding_evidence(steady))
+
+    def test_no_hourly_series_is_no_evidence(self):
+        for series in (None, [], "absent"):
+            rows = self.plan(engine.TradeMode.PROFIT, series)
+            self.assertEqual(rows["Steady"].replay.long_profit, 0.0)
+            self.assertFalse(rows["Steady"].allocated_quantity)
+
+    def test_active_is_planned_without_it(self):
+        rows = self.plan(engine.TradeMode.ACTIVE, hourly(high=104))
+        self.assertEqual(self.asked, [])
+        self.assertIsNone(rows["Steady"].replay.long_profit)
+        self.assertGreater(rows["Steady"].allocated_quantity or 0, 0)
+
+    def test_switched_off_the_plan_is_the_one_of_before(self):
+        off = replace(engine.with_order_size(engine.DEFAULT_CALIBRATION,
+                                             "large"), long_replay_hours=0.0)
+        rows = self.plan(engine.TradeMode.PROFIT, hourly(high=104), off)
+        self.assertEqual(self.asked, [])
+        self.assertGreater(rows["Steady"].allocated_quantity or 0, 0)
 
 
 class PolicyTests(unittest.TestCase):

@@ -11,6 +11,8 @@ Methods:
 - ``policy``: the shipped pipeline under ``filters.automatic_profile``.
 - ``CAPTURE_GRID`` (``policy_x00``, ``policy_x15``, ``policy_x30``): the
   policy sized on other shares of the volume crossing its price.
+- ``policy_before``: the policy and the execution rules of before December
+  2026 at order size large, the baseline of that month's changes.
 - ``browser``: the web app's own planner, ``docs/index.html`` run under Node.
 - naive baselines: quoted margin and a seeded random pick with an equal split
   of the free coins. No fill model at all.
@@ -90,13 +92,13 @@ class Context:
 
     def screen_for(self, config: filters.FilterConfig) -> filters.ScreenResult:
         """Stage-1 screen, shared by every method whose config scores alike."""
-        # touch_fill_weight and crossing_capture_share only act on measured
-        # reach, never in stage 1.
+        # touch_fill_weight, the capture shares and the week-long replay
+        # only act on measured reach and replay, never in stage 1.
         key = (config.capital, config.account, config.trade_mode,
                config.overnight_hours, config.nature_rune_cost,
                replace(config.calibration, touch_fill_weight=0.0,
                        crossing_capture_share=0.0,
-                       resting_capture_share=0.0),
+                       resting_capture_share=0.0, long_replay_hours=0.0),
                config.max_position_capital)
         if key not in self._screens:
             s = self.snapshot
@@ -119,12 +121,18 @@ class Context:
 
     reach = recent
 
+    def long(self, item_id: int):
+        # The live /timeseries route returns 365 one-hour buckets; the
+        # week-long replay reads the newest of them.
+        return self.panel.recent_1h(item_id, self.now, browser.LONG_HOURS)
+
     def refine(self, result: filters.ScreenResult,
                config: Optional[filters.FilterConfig] = None
                ) -> filters.ScreenResult:
         return filters.refine_with_history(
             result, self.history, config or self.config, self.now, DEEP_TOP_K,
-            fetch_recent=self.recent, fetch_reach=self.reach)
+            fetch_recent=self.recent, fetch_reach=self.reach,
+            fetch_long=self.long)
 
     def slot_config(self, capital: int, slots: int,
                     base: Optional[filters.FilterConfig] = None) -> SlotConfig:
@@ -138,6 +146,9 @@ class Context:
 class Method:
     """``candidates`` once per decision time, ``allocate`` once per bank."""
     name = ""
+    # True: realise the offers under the execution rules of before December
+    # 2026 (unsold stock sold off at the planning deadline), for a baseline.
+    before = False
 
     def candidates(self, context: Context):
         raise NotImplementedError
@@ -152,8 +163,9 @@ class Pipeline(Method):
 
     def __init__(self, name: str,
                  config: Callable[[filters.FilterConfig],
-                                  filters.FilterConfig]):
-        self.name, self.configure = name, config
+                                  filters.FilterConfig],
+                 before: bool = False):
+        self.name, self.configure, self.before = name, config, before
 
     def config_for(self, context: Context) -> filters.FilterConfig:
         return self.configure(context.config)
@@ -264,6 +276,16 @@ def policy_capture(share: float) -> Callable[[filters.FilterConfig],
     return configure
 
 
+def policy_before(config: filters.FilterConfig) -> filters.FilterConfig:
+    """The policy as shipped until December 2026, at order size large: no
+    replay over a week of hourly buckets. Realised with the execution rules
+    of then (Method.before). The series it read live left out the buckets
+    without trades; here it reads the regular grid like every other method."""
+    config = policy_capture(engine.ORDER_SIZES["large"])(config)
+    return replace(config, calibration=replace(config.calibration,
+                                               long_replay_hours=0.0))
+
+
 # The policy under other values of the share of crossing volume an offer is
 # sized on, in every strategy. 0 is the queue share; the default is
 # policy_x00 (order size "careful"); 0.15 and 0.30 are the order sizes
@@ -284,6 +306,7 @@ def _registry() -> Dict[str, Method]:
     ]
     methods += [Pipeline(name, config=policy_capture(share))
                 for name, share in CAPTURE_GRID.items()]
+    methods += [Pipeline("policy_before", config=policy_before, before=True)]
     methods += [Browser("browser")]
     return {method.name: method for method in methods}
 
@@ -291,4 +314,4 @@ def _registry() -> Dict[str, Method]:
 METHODS: Dict[str, Method] = _registry()
 BROWSER_METHODS = ("browser",)
 DEFAULT_METHODS = [name for name in METHODS if name not in BROWSER_METHODS
-                   and name not in CAPTURE_GRID]
+                   and name not in CAPTURE_GRID and name != "policy_before"]

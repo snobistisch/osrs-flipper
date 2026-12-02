@@ -423,7 +423,7 @@ test('a careful plan that leaves most of the bank idle names the setting', () =>
   const hint = (strategy, orderSize, committed) => run(
     `orderSizeHint({ strategy: "${strategy}", orderSize: "${orderSize}", capital: 20000000 }, ${committed})`);
   assert.equal(hint('active', 'careful', 1100000),
-    'Order size is set to careful. Balanced or large commit more of the bank; neither has been tested on held-out data.');
+    'Order size is set to careful. Balanced or large commit more of the bank, and earned more on the held-out fortnight of December 2026.');
   assert.equal(hint('active', 'careful', 6000000), '');
   assert.equal(hint('active', 'large', 1100000), '');
   for (const strategy of ['overnight', 'profit']) {
@@ -546,8 +546,22 @@ test('saved Active offers get a reprice reminder, then a cancel deadline', () =>
   assert.equal(run(`executionTimingNote(${offer}, 600 * 1000)`), null);
   assert.match(run(`executionTimingNote(${offer}, 1000 * 1000)`), /not one unit has bought/);
   assert.equal(run(`executionTimingNote({ ...${offer}, bought: 5 }, 1000 * 1000)`), null);
+  // Past the deadline an Active buy is cancelled, but bought stock stays
+  // listed until twelve hours after the offer was placed.
   assert.match(run(`executionTimingNote({ ...${offer}, bought: 5 }, 7300 * 1000)`),
-    /cancel what is left/);
+    /cancel what is left of the buy, and leave what you bought listed .* until 12h after you placed/);
+  assert.match(run(`executionTimingNote(${offer}, 7300 * 1000)`),
+    /nothing bought: cancel the buy/);
+  assert.match(run(`executionTimingNote({ ...${offer}, bought: 5 }, 12 * 3600 * 1000)`),
+    /sell what is still unsold at the going price/);
+  assert.equal(run(`executionTimingNote({ ...${offer}, bought: 100, sold: 100 }, 13 * 3600 * 1000)`), null);
+  // Max profit keeps its own deadline: cancel what is left.
+  assert.match(run(`executionTimingNote({ ...${offer}, mode: "profit", bought: 5 }, 7300 * 1000)`),
+    /cancel what is left, re-check/);
+  assert.match(run('repriceText({ mode: "active", repriceCheckSeconds: 900, cancelBySeconds: 7200 })'),
+    /BUY NOT FILLED BY 2h\? CANCEL ITS REST · KEEP THE SELL LISTED UP TO 12H AFTER PLACING/);
+  assert.match(run('repriceText({ mode: "profit", repriceCheckSeconds: 900, cancelBySeconds: 86400 })'),
+    /NOT SOLD BY 24h\? CANCEL THE REST/);
   assert.equal(run(`executionTimingNote({ ...${offer}, mode: "overnight" }, 9e9)`), null);
   // Offers saved before the band existed still get the 45-minute rule.
   assert.match(run('executionTimingNote({ mode: "active", createdAt: 0, qty: 1 }, 2800 * 1000)'),

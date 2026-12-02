@@ -61,7 +61,8 @@ def parse_args(argv):
                         "balanced 15%%, large 30%%). Larger orders earn more "
                         "if your offers fill quickly and lose more if they do "
                         "not. Default large, the rate real offers filled at; "
-                        "only careful has been tested on held-out data")
+                        "on the held-out fortnight of December 2026 the "
+                        "larger sizes earned more in every strategy")
     p.add_argument("--top", type=_non_negative_int, default=20,
                    help="rows to show")
     p.add_argument("--deep", type=_non_negative_int, default=15,
@@ -242,23 +243,38 @@ def print_table(result, opts, config, exempt, nature_cost, archive_note):
                   timing_value,
                   row.p_fill * 100, value))
         if row.replay is not None:
+            week = ("" if row.replay.long_profit is None else
+                    "; {:,.0f} gp on its last {:.0f} days of 1h trading".format(
+                        row.replay.long_profit,
+                        config.calibration.long_replay_hours / 24))
             print("{:<24} · replayed on its last day of 5m trading: {:,.0f} gp "
                   "per offer ({:,.0f} older half, {:,.0f} newer), completed "
-                  "{:.0%} of the time, lost money {:.0%}".format(
+                  "{:.0%} of the time, lost money {:.0%}{}".format(
                       "", row.replay.mean_profit, row.replay.older_profit,
                       row.replay.newer_profit, row.replay.completion_rate,
-                      row.replay.loss_rate))
+                      row.replay.loss_rate, week))
         if relist and (row.allocated_quantity or 0) > 0:
+            # Max profit: cancel what is left at its deadline. Active: only
+            # the unfilled part of the buy; bought stock stays listed.
+            late = ("Not sold by {}? cancel the rest".format(
+                        engine.format_duration(row.cancel_by_seconds))
+                    if profit else
+                    "Buy not filled by {}? cancel its rest; keep the sell "
+                    "listed up to {:.0f}h after placing".format(
+                        engine.format_duration(row.cancel_by_seconds),
+                        config.calibration.active_exit_hours))
             print("{:<24} · 80% done by {}; nothing bought after {}? re-check "
-                  "the margin and reprice. Not sold by {}? cancel the rest"
+                  "the margin and reprice. {}"
                   .format("", engine.format_duration(row.round_trip_p80_seconds),
                           engine.format_duration(row.reprice_check_seconds),
-                          engine.format_duration(row.cancel_by_seconds)))
+                          late))
         if config.trade_mode is engine.TradeMode.OVERNIGHT:
             print("{:<24} · {:,.0f} expected bought by return; {:.0%} may remain "
-                  "after {:.0f}h liquidation; {:,.0f} gp stress downside".format(
+                  "after {:.0f}h of selling (leave it listed, up to {:.0f}h "
+                  "after your return); {:,.0f} gp stress downside".format(
                                       "", row.expected_buy_qty, row.p_stranded,
                                       row.liquidation_hours,
+                                      config.calibration.away_exit_hours,
                                       row.downside_risk_gp))
         if profit:
             print("{:<24} · {:.0%} may still be unsold at the {:.0f}h deadline; "
@@ -275,7 +291,11 @@ def print_table(result, opts, config, exempt, nature_cost, archive_note):
               "distribution. An ETA is a band, not a promise. EV/SLOT/H divides "
               "expected completed profit by expected slot occupancy — a slot "
               "freed in 20 minutes is worth more than one held for four hours "
-              "at twice the margin.".format(config.horizon_hours))
+              "at twice the margin. Stock that has not sold when the buy is "
+              "cancelled stays listed, up to {:.0f}h after you placed the "
+              "offer: selling it off at once is what cost most in the "
+              "backtest.".format(config.horizon_hours,
+                                 config.calibration.active_exit_hours))
         ranking_explanation = "EV/SLOT/H"
     elif profit:
         print("TRIP P50-P90 = both sequential legs: the median and the time "
@@ -293,20 +313,29 @@ def print_table(result, opts, config, exempt, nature_cost, archive_note):
               "post-return liquidation window. HORIZON EV includes partial "
               "fills and the stress cost of inventory still unsold. A buy "
               "under today's price ('away bid') only fills on a dip and is "
-              "only chosen for items that measurably bounce back. Before you "
-              "go: leave listed sells in place; cancel Active buys that have "
-              "not filled.")
+              "only chosen for items that measurably bounce back. What has "
+              "not sold in that window can stay listed, up to {:.0f}h after "
+              "your return. Before you go: leave listed sells in place; "
+              "cancel Active buys that have not filled.".format(
+                  config.calibration.away_exit_hours))
         ranking_explanation = "HORIZON EV"
     print("Rows with a replay line are ranked on it: {} is what the exact "
           "offer earned when replayed on the item's own recent 5-minute "
-          "buckets, taking the weaker half of that window. A buy fills "
+          "buckets, taking the weaker half of that window{}. A buy fills "
           "only where sellers traded below your price, a sell only where "
           "buyers traded above it, and stock unsold at the deadline is "
           "sold at the instant-sell price. Only such rows are funded. "
           "This is measured on public trades, not on your fills: the "
           "share of passing volume that reaches your offer is an "
           "assumption until journal.py holds real offers{}.".format(
-              ranking_explanation, _capture_note(config)))
+              ranking_explanation,
+              (" and, for this strategy, the weaker half of its last {:.0f} "
+               "days of 1-hour buckets".format(
+                   engine.long_replay_window(config.trade_mode,
+                                             config.calibration) / 24)
+               if engine.long_replay_window(config.trade_mode,
+                                            config.calibration) else ""),
+              _capture_note(config)))
     print("MEASURED = the score before shrinkage; {} is after. Ranking hundreds "
           "of noisy estimates surfaces the biggest errors rather than the "
           "biggest values, so each score is pulled toward the market average "
@@ -368,6 +397,14 @@ def main(argv=None):
         except api.ApiError:
             return None
 
+    def fetch_long(item_id):
+        # The week of 1-hour buckets Max profit and Away offers are replayed
+        # on as well; asked only for rows the 5-minute replay let through.
+        try:
+            return client.timeseries(item_id, engine.LONG_REPLAY_TIMESTEP)
+        except api.ApiError:
+            return None
+
     try:
         result = filters.rank_flips(
             items, quotes, activity_5m, activity_1h, config, now=time.time(),
@@ -377,6 +414,7 @@ def main(argv=None):
             # One 5-minute series per item serves the recent-execution
             # evidence, the measured reach and the replay.
             fetch_reach=fetch_recent if opts.deep > 0 else None,
+            fetch_long=fetch_long if opts.deep > 0 else None,
             limit_used=journal.recent_limit_usage())
         if opts.mode == "crash":
             print_crash_table(result, opts)

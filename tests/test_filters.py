@@ -521,7 +521,7 @@ class HistoryStageTests(unittest.TestCase):
         cfg = filters.FilterConfig(capital=10_000_000)
         result = filters.screen({1: item()}, {1: quote()}, {1: act_5m()},
                                 {1: act_1h()}, cfg, NOW, NO_EXEMPTIONS)
-        recent = [{"timestamp": index * 300,
+        recent = [{"timestamp": int(NOW) - (72 - index) * 300,
                    "avgHighPrice": 1_250, "avgLowPrice": 950,
                    "highPriceVolume": 2_000, "lowPriceVolume": 2_000}
                   for index in range(72)]

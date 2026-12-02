@@ -180,6 +180,17 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(opts.overnight_hours, 8)
 
 
+class SellPatienceTests(unittest.TestCase):
+    def test_keep_sell_listed_hours_per_strategy(self):
+        calibration = engine.DEFAULT_CALIBRATION
+        self.assertEqual(agent._keep_listed_hours(engine.TradeMode.ACTIVE),
+                         calibration.active_exit_hours)
+        self.assertEqual(agent._keep_listed_hours(engine.TradeMode.OVERNIGHT),
+                         calibration.away_exit_hours)
+        # Max profit's deadline is its horizon.
+        self.assertIsNone(agent._keep_listed_hours(engine.TradeMode.PROFIT))
+
+
 class ItemResolutionTests(unittest.TestCase):
     class FakeItem:
         def __init__(self, name):
