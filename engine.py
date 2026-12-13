@@ -462,7 +462,13 @@ class Calibration:
     # assumption both earned less (docs/audit-2026-11.md, December addendum). Active is not replayed there: an hour is too coarse for a 4-hour
     # offer, and it lost half of its profit on a 12-day trial. 0 = off.
     # docs/audit-2026-11.md, addendum of December 2026.
-    long_replay_hours: float = 168.0
+    # Off since 13 December 2026: the replay holds today's absolute buy and
+    # sell prices against a week of prices, so any item whose level moved
+    # more than its margin that week (most do) loses there whatever its
+    # spread. On live data of 13 December it cut the best Max profit offer
+    # from about 245k to 35k gp (Dragonstone bracelet: +158k on the 5-minute
+    # replay, -148k on the week). To return, it has to follow the price level.
+    long_replay_hours: float = 0.0
     # How long bought stock may stay listed before what is unsold is sold at
     # the going price: hours after an Active offer was placed, and hours
     # after the return from an Away absence. The plan is still chosen on the

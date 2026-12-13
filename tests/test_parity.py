@@ -918,15 +918,11 @@ class PlanParityTests(unittest.TestCase):
                         self.assertClose(row.replay.stable_profit,
                                          other["replayStable"], label,
                                          abs_tol=1e-6)
-                        # Away and Max profit rest on the week as well.
-                        if strategy == "active":
-                            self.assertIsNone(row.replay.long_profit, label)
-                            self.assertIsNone(other["replayWeek"], label)
-                        else:
-                            self.assertGreater(row.replay.long_profit, 0, label)
-                            self.assertClose(row.replay.long_profit,
-                                             other["replayWeek"], label,
-                                             abs_tol=1e-6)
+                        # The week replay is off by default in both
+                        # (engine.Calibration.long_replay_hours); its parity
+                        # is test_week_long_replay_matches_exactly.
+                        self.assertIsNone(row.replay.long_profit, label)
+                        self.assertIsNone(other["replayWeek"], label)
                         self.assertClose(row.p_fill, other["pFill"], label)
                         self.assertEqual(row.plan_reason, other["reason"], label)
                     self.assertLessEqual(

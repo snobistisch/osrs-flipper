@@ -278,12 +278,15 @@ class LongReplayTests(unittest.TestCase):
 
     def test_only_resting_strategies_are_replayed_over_days(self):
         self.assertEqual(engine.long_replay_window(engine.TradeMode.ACTIVE), 0)
-        self.assertEqual(engine.long_replay_window(engine.TradeMode.PROFIT), 168)
+        # Off by default since 13 December 2026 (engine.Calibration).
+        self.assertEqual(engine.long_replay_window(engine.TradeMode.PROFIT), 0)
+        on = replace(engine.DEFAULT_CALIBRATION, long_replay_hours=168.0)
         self.assertEqual(
-            engine.long_replay_window(engine.TradeMode.OVERNIGHT), 168)
-        off = replace(engine.DEFAULT_CALIBRATION, long_replay_hours=0.0)
+            engine.long_replay_window(engine.TradeMode.PROFIT, on), 168)
         self.assertEqual(
-            engine.long_replay_window(engine.TradeMode.PROFIT, off), 0)
+            engine.long_replay_window(engine.TradeMode.OVERNIGHT, on), 168)
+        self.assertEqual(
+            engine.long_replay_window(engine.TradeMode.ACTIVE, on), 0)
 
     def test_a_week_of_hourly_buckets_holds_a_day_long_offer_73_times(self):
         offer = dict(buy=101, sell=109, qty=10, buy_share=0.5, sell_share=0.5,
@@ -321,8 +324,8 @@ class LongReplayTests(unittest.TestCase):
                     "lowPriceVolume": 20000} for i in range(60)]
         config = filters.FilterConfig(
             capital=1_000_000, trade_mode=mode,
-            calibration=calibration or engine.with_order_size(
-                engine.DEFAULT_CALIBRATION, "large"))
+            calibration=calibration or replace(engine.with_order_size(
+                engine.DEFAULT_CALIBRATION, "large"), long_replay_hours=168.0))
 
         def recent(item_id):
             # The fluke fails on its own 5-minute series already.
@@ -368,6 +371,13 @@ class LongReplayTests(unittest.TestCase):
 
     def test_active_is_planned_without_it(self):
         rows = self.plan(engine.TradeMode.ACTIVE, hourly(high=104))
+        self.assertEqual(self.asked, [])
+        self.assertIsNone(rows["Steady"].replay.long_profit)
+        self.assertGreater(rows["Steady"].allocated_quantity or 0, 0)
+
+    def test_off_by_default(self):
+        default = engine.with_order_size(engine.DEFAULT_CALIBRATION, "large")
+        rows = self.plan(engine.TradeMode.PROFIT, hourly(high=104), default)
         self.assertEqual(self.asked, [])
         self.assertIsNone(rows["Steady"].replay.long_profit)
         self.assertGreater(rows["Steady"].allocated_quantity or 0, 0)

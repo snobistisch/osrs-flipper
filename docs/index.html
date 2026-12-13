@@ -1369,7 +1369,10 @@ const CAL = {
   // and Away from 2.4k to 4.7k (mean of six fill assumptions); on the
   // held-out fortnight the gain was smaller and not significant. 0 = off.
   // Not for Active (longReplayWindow). Same as engine.Calibration.
-  long_replay_hours: 168.0,
+  // Off since 13 December 2026: it held today's absolute prices against a
+  // week of prices, so any item that moved more than its margin lost there
+  // and the best Max profit offers fell from ~245k to ~35k gp.
+  long_replay_hours: 0.0,
   // How long bought stock may stay listed before what is unsold is sold at
   // the going price: hours after an Active offer was placed, hours after
   // the return from an Away absence. The plan is still chosen on the strict
